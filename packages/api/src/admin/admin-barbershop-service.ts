@@ -639,54 +639,7 @@ export class AdminBarbershopService {
       query = query.eq('status', filters.status);
     }
 
-    if (filters?.locationId && filters.locationId !== 'all') {
-      query = query.eq('location_id', filters.locationId);
-    }
-
-    let { data, error } = await query;
-
-    // Fallback if location_id query fails due to missing column in cache
-    if ((error || !data) && filters?.locationId) {
-      let fbQuery = admin
-        .from('bookings')
-        .select(`
-          *,
-          service:services(*),
-          staff:staff(*),
-          customer:profiles(*)
-        `)
-        .order('start_time', { ascending: true });
-
-      if (filters?.date && filters.date !== 'all') {
-        const sastNow = new Date(new Date().toLocaleString('en-US', { timeZone: 'Africa/Johannesburg' }));
-        const todayDateStr = `${sastNow.getFullYear()}-${String(sastNow.getMonth() + 1).padStart(2, '0')}-${String(sastNow.getDate()).padStart(2, '0')}`;
-        const todayStart = new Date(`${todayDateStr}T00:00:00+02:00`).toISOString();
-        const todayEnd = new Date(`${todayDateStr}T23:59:59.999+02:00`).toISOString();
-
-        if (filters.date === 'upcoming') {
-          fbQuery = fbQuery.gte('start_time', todayStart);
-        } else if (filters.date === 'today') {
-          fbQuery = fbQuery.gte('start_time', todayStart).lte('start_time', todayEnd);
-        } else if (filters.date === 'past') {
-          fbQuery = fbQuery.lt('start_time', todayStart);
-        } else {
-          const dayStart = new Date(`${filters.date}T00:00:00+02:00`).toISOString();
-          const dayEnd = new Date(`${filters.date}T23:59:59.999+02:00`).toISOString();
-          fbQuery = fbQuery.gte('start_time', dayStart).lte('start_time', dayEnd);
-        }
-      }
-      if (filters?.staffId && filters.staffId !== 'all') {
-        fbQuery = fbQuery.eq('staff_id', filters.staffId);
-      }
-      if (filters?.status && filters.status !== 'all') {
-        fbQuery = fbQuery.eq('status', filters.status);
-      }
-      const { data: fbData, error: fbError } = await fbQuery;
-      if (!fbError && fbData) {
-        data = fbData;
-        error = null;
-      }
-    }
+    const { data, error } = await query;
 
     if (error || !data) {
       console.error('Failed to list bookings:', error);
@@ -694,15 +647,25 @@ export class AdminBarbershopService {
     }
 
     const locations = await BarbershopService.listLocations();
-    return data.map((b: any) => {
+    const mapped = data.map((b: any) => {
       const locId = b.location_id || b.staff?.location_id || 'loc-cpt-flagship';
+      const staffLocId = b.staff?.location_id || null;
       const loc = locations.find((l) => l.id === locId) || locations[0] || null;
       return {
         ...b,
         location_id: locId,
         location: loc,
+        location_mismatch: Boolean(b.location_id && staffLocId && b.location_id !== staffLocId),
       };
     });
+
+    if (filters?.locationId && filters.locationId !== 'all') {
+      return mapped.filter(
+        (b: any) => b.location_id === filters.locationId || b.staff?.location_id === filters.locationId
+      );
+    }
+
+    return mapped;
   }
 
   /**

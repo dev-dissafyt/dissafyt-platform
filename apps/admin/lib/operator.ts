@@ -66,7 +66,7 @@ export function setActiveOperator(operator: AdminOperator): void {
   }
 }
 
-export async function logoutAdmin(): Promise<void> {
+export async function logoutAdmin(redirectReason?: string): Promise<void> {
   if (typeof window === 'undefined') return;
   try {
     const supabase = getSupabaseBrowserClient();
@@ -75,11 +75,18 @@ export async function logoutAdmin(): Promise<void> {
     // ignore
   }
 
-  // Clear cookies
-  document.cookie = 'dissafyt_admin_token=; path=/; max-age=0; SameSite=Lax';
-  document.cookie = 'dissafyt_admin_email=; path=/; max-age=0; SameSite=Lax';
-  document.cookie = 'dissafyt_admin_role=; path=/; max-age=0; SameSite=Lax';
-  document.cookie = 'dissafyt_admin_location_id=; path=/; max-age=0; SameSite=Lax';
+  // Clear cookies on both host and wildcard domain
+  const domainPart = getCookieDomain();
+  const clearCookie = (name: string) => {
+    document.cookie = `${name}=; path=/; max-age=0; SameSite=Lax`;
+    if (domainPart) {
+      document.cookie = `${name}=; path=/; max-age=0; SameSite=Lax${domainPart}`;
+    }
+  };
+  clearCookie('dissafyt_admin_token');
+  clearCookie('dissafyt_admin_email');
+  clearCookie('dissafyt_admin_role');
+  clearCookie('dissafyt_admin_location_id');
 
   try {
     localStorage.removeItem(STORAGE_KEY);
@@ -87,7 +94,7 @@ export async function logoutAdmin(): Promise<void> {
     // ignore
   }
 
-  window.location.href = '/login';
+  window.location.href = redirectReason ? `/login?error=${encodeURIComponent(redirectReason)}` : '/login';
 }
 
 function getCookie(name: string): string | null {
@@ -168,12 +175,16 @@ export async function adminFetch(input: RequestInfo | URL, init?: RequestInit): 
         document.cookie = `dissafyt_admin_token=${encodeURIComponent(freshToken)}; path=/; max-age=${maxAge}; SameSite=Lax${domainPart}`;
         headers.set('Authorization', `Bearer ${freshToken}`);
         res = await fetch(input, {
+          cache: init?.cache || 'no-store',
           ...init,
           headers,
         });
       }
     } catch {
       // ignore
+    }
+    if (res.status === 401) {
+      await logoutAdmin('session_expired');
     }
   }
 

@@ -24,6 +24,7 @@ interface PaymentAuditRecord {
 export default function FinancePage() {
   const [records, setRecords] = useState<PaymentAuditRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
   const [operator, setOperator] = useState<AdminOperator>(DEFAULT_OPERATOR);
@@ -31,14 +32,19 @@ export default function FinancePage() {
 
   async function fetchPayments() {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await adminFetch('/api/payments');
       if (res.ok) {
         const data = await res.json();
         setRecords(data);
+      } else {
+        const errBody = await res.json().catch(() => ({}));
+        setLoadError(errBody.error || `Failed to load payment records (HTTP ${res.status}).`);
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to load payment logs:', e);
+      setLoadError(e?.message || 'Network error while loading payment logs.');
     } finally {
       setLoading(false);
     }
@@ -55,11 +61,13 @@ export default function FinancePage() {
   const liveRecords = records.filter((r) => (r as any).is_test !== true);
 
   const filtered = liveRecords.filter((r) => {
+    const q = search.toLowerCase();
     const matchesSearch =
-      (r.provider_reference && r.provider_reference.toLowerCase().includes(search.toLowerCase())) ||
-      (r.customer_email && r.customer_email.toLowerCase().includes(search.toLowerCase())) ||
-      (r.customer_name && r.customer_name.toLowerCase().includes(search.toLowerCase())) ||
-      r.id.toLowerCase().includes(search.toLowerCase());
+      (r.provider_reference && r.provider_reference.toLowerCase().includes(q)) ||
+      (r.customer_email && r.customer_email.toLowerCase().includes(q)) ||
+      (r.customer_name && r.customer_name.toLowerCase().includes(q)) ||
+      (r.related_id && r.related_id.toLowerCase().includes(q)) ||
+      r.id.toLowerCase().includes(q);
 
     const matchesType = filterType === 'all' || r.related_type === filterType;
     return matchesSearch && matchesType;
@@ -109,6 +117,15 @@ export default function FinancePage() {
           Refresh
         </Button>
       </div>
+
+      {loadError && (
+        <div className="rounded-xl border border-red-500/40 bg-red-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-red-200">
+          <span>{loadError}</span>
+          <Link href="/login" className="font-semibold text-amber-400 hover:underline whitespace-nowrap">
+            Sign in again &rarr;
+          </Link>
+        </div>
+      )}
 
       {/* Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-6">

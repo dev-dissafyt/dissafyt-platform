@@ -108,11 +108,13 @@ export default function AdminDashboardPage() {
   const [metrics, setMetrics] = useState<OperationalMetrics | null>(null);
   const [batchData, setBatchData] = useState<any>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [operator, setOperator] = useState<AdminOperator>(DEFAULT_OPERATOR);
   const [mounted, setMounted] = useState(false);
 
   async function fetchMetrics() {
     setLoading(true);
+    setLoadError(null);
     try {
       const activeOp = getActiveOperator();
       const isScoped = activeOp.role === 'barbershop_manager' || activeOp.role === 'barber';
@@ -123,13 +125,17 @@ export default function AdminDashboardPage() {
       if (reportingRes.ok) {
         const data = await reportingRes.json();
         setMetrics(data);
+      } else {
+        const errBody = await reportingRes.json().catch(() => ({}));
+        setLoadError(errBody.error || `Failed to load operational metrics (HTTP ${reportingRes.status}).`);
       }
       if (batchRes && batchRes.ok) {
         const bData = await batchRes.json();
         setBatchData(bData);
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error('Failed to load operational metrics:', e);
+      setLoadError(e?.message || 'Network error while loading dashboard metrics.');
     } finally {
       setLoading(false);
     }
@@ -169,6 +175,15 @@ export default function AdminDashboardPage() {
           Refresh Live Data
         </Button>
       </div>
+
+      {loadError && (
+        <div className="rounded-xl border border-red-500/40 bg-red-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-red-200">
+          <span>{loadError}</span>
+          <Link href="/login" className="font-semibold text-amber-400 hover:underline whitespace-nowrap">
+            Sign in again &rarr;
+          </Link>
+        </div>
+      )}
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">

@@ -626,8 +626,8 @@ export class BarbershopService {
     }
     let { data: activeStaff, error: stErr } = await staffQuery;
 
-    // Fallback if location_id column does not exist yet in Postgres schema cache
-    if ((stErr || !activeStaff || activeStaff.length === 0) && params.locationId) {
+    // Fallback ONLY if location_id column does not exist yet in Postgres schema cache
+    if (stErr && stErr.message?.toLowerCase().includes('location_id') && params.locationId) {
       let fbQuery = admin.from('staff').select('*').eq('is_active', true);
       if (params.staffId && params.staffId !== 'any') {
         fbQuery = fbQuery.eq('id', params.staffId);
@@ -1086,8 +1086,9 @@ export class BarbershopService {
       };
     }
 
-    // 2. Resolve and assign specialist (enforcing specialty match & specialist working schedule)
+    // 2. Resolve and assign specialist (enforcing location, specialty match & working schedule)
     let assignedStaffId = input.staff_id || null;
+    let resolvedLocationId = input.location_id || 'loc-cpt-flagship';
 
     // Fetch active staff
     const { data: activeStaff } = await admin.from('staff').select('*').eq('is_active', true);
@@ -1099,6 +1100,17 @@ export class BarbershopService {
       const barber = activeStaff.find((s) => s.id === assignedStaffId);
       if (!barber) {
         return { success: false, error: 'Requested specialist is not active or does not exist.' };
+      }
+
+      const barberLoc = barber.location_id || 'loc-cpt-flagship';
+      if (input.location_id && barber.location_id && barber.location_id !== input.location_id) {
+        return {
+          success: false,
+          error: `${barber.display_name} is stationed at another studio location. Please select a specialist at your chosen studio.`,
+        };
+      }
+      if (!input.location_id) {
+        resolvedLocationId = barberLoc;
       }
 
       const staffSpecialty = barber.specialty || 'barber';
@@ -1141,10 +1153,11 @@ export class BarbershopService {
         };
       }
     } else {
-      // "Any specialist" selected: find first free specialist matching the service's specialty & schedule
+      // "Any specialist" selected: find first free specialist stationed at this location matching specialty & schedule
       let freeBarber: Staff | null = null;
       const matchingSpecialists = activeStaff.filter(
         (s: any) =>
+          (s.location_id || 'loc-cpt-flagship') === resolvedLocationId &&
           (s.specialty || 'barber') === requiredSpecialty &&
           BarbershopService.isSpecialistWorkingAtSlot(
             s,
@@ -1204,8 +1217,6 @@ export class BarbershopService {
     } catch (subErr: any) {
       console.warn('Subscription quota verification fallback:', subErr?.message);
     }
-
-    const resolvedLocationId = input.location_id || 'loc-cpt-flagship';
 
     // 2b. Location-specific pricing and availability check
     let effectiveServicePrice = Number(service.price || 0);

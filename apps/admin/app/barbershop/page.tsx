@@ -38,6 +38,8 @@ import {
   CheckCircle2,
   Sliders,
   Store,
+  Search,
+  AlertTriangle,
 } from 'lucide-react';
 import { adminFetch, getActiveOperator, AdminOperator, DEFAULT_OPERATOR } from '@/lib/operator';
 
@@ -180,6 +182,8 @@ export default function AdminBarbershopPage() {
   // --- TAB 1: APPOINTMENTS STATE ---
   const [bookings, setBookings] = useState<BookingRecord[]>([]);
   const [loadingBookings, setLoadingBookings] = useState(false);
+  const [bookingsError, setBookingsError] = useState<string | null>(null);
+  const [bookingSearch, setBookingSearch] = useState('');
   const [filterDate, setFilterDate] = useState<string>('upcoming');
   const [filterStaffId, setFilterStaffId] = useState('all');
   const [filterStatus, setFilterStatus] = useState('all');
@@ -282,6 +286,7 @@ export default function AdminBarbershopPage() {
   // --- LOAD DATA ---
   async function loadBookings() {
     setLoadingBookings(true);
+    setBookingsError(null);
     try {
       const params = new URLSearchParams();
       if (filterDate) params.set('date', filterDate);
@@ -290,9 +295,15 @@ export default function AdminBarbershopPage() {
       if (filterLocationId !== 'all') params.set('locationId', filterLocationId);
 
       const res = await adminFetch(`/api/bookings?${params.toString()}`);
-      if (res.ok) setBookings(await res.json());
-    } catch (e) {
+      if (res.ok) {
+        setBookings(await res.json());
+      } else {
+        const errBody = await res.json().catch(() => ({}));
+        setBookingsError(errBody.error || `Failed to load appointments (HTTP ${res.status}).`);
+      }
+    } catch (e: any) {
       console.error(e);
+      setBookingsError(e?.message || 'Network error while loading appointments.');
     } finally {
       setLoadingBookings(false);
     }
@@ -941,15 +952,29 @@ export default function AdminBarbershopPage() {
     }
   }
 
-  // Filter bookings by location
+  // Filter bookings by location and search query
   const filteredBookings = bookings.filter((b) => {
-    if (selectedBranchId !== 'all') {
-      const bookingLocId = (b as any).location_id || (b.staff as any)?.location_id || 'loc-cpt-flagship';
-      return bookingLocId === selectedBranchId;
-    }
-    if (filterLocationId === 'all') return true;
     const bookingLocId = (b as any).location_id || (b.staff as any)?.location_id || 'loc-cpt-flagship';
-    return bookingLocId === filterLocationId;
+    const staffLocId = (b.staff as any)?.location_id || null;
+
+    if (selectedBranchId !== 'all') {
+      if (bookingLocId !== selectedBranchId && staffLocId !== selectedBranchId) return false;
+    } else if (filterLocationId !== 'all') {
+      if (bookingLocId !== filterLocationId && staffLocId !== filterLocationId) return false;
+    }
+
+    if (bookingSearch.trim()) {
+      const q = bookingSearch.trim().toLowerCase();
+      const matches =
+        b.id.toLowerCase().includes(q) ||
+        (b.customer?.email || '').toLowerCase().includes(q) ||
+        (b.customer?.full_name || '').toLowerCase().includes(q) ||
+        (b.staff?.display_name || '').toLowerCase().includes(q) ||
+        (b.service?.name || '').toLowerCase().includes(q);
+      if (!matches) return false;
+    }
+
+    return true;
   });
 
   const selectedLocationObj = locations.find((l) => l.id === selectedBranchId);
@@ -1431,9 +1456,20 @@ export default function AdminBarbershopPage() {
           </div>
 
           {/* Filter Bar */}
-          <Card className="border-stone-800 bg-stone-900/60 p-4">
+          <Card className="border-stone-800 bg-stone-900/60 p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="flex flex-wrap items-center gap-3">
+                <div className="relative">
+                  <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-stone-500" />
+                  <Input
+                    type="text"
+                    placeholder="Search client email, name, or ID..."
+                    value={bookingSearch}
+                    onChange={(e) => setBookingSearch(e.target.value)}
+                    className="w-56 pl-8 bg-stone-950 border-stone-800 text-xs text-white"
+                  />
+                </div>
+
                 <div className="flex items-center space-x-1.5">
                   <Calendar className="h-4 w-4 text-stone-400" />
                   <Input
@@ -1539,6 +1575,19 @@ export default function AdminBarbershopPage() {
             </div>
           </Card>
 
+          {bookingsError && (
+            <div className="rounded-xl border border-red-500/40 bg-red-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-red-200">
+              <span>{bookingsError}</span>
+              <button
+                type="button"
+                onClick={loadBookings}
+                className="font-semibold text-amber-400 hover:underline whitespace-nowrap"
+              >
+                Retry &rarr;
+              </button>
+            </div>
+          )}
+
           {/* Bookings Table / List */}
           {loadingBookings ? (
             <div className="py-12 text-center text-sm text-stone-500">Loading appointments...</div>
@@ -1630,6 +1679,20 @@ export default function AdminBarbershopPage() {
                                 {b.location?.name || locations.find((l) => l.id === b.location_id)?.name || 'Dissafyt Studio, Cape Town'}
                               </span>
                             </div>
+                            <span className="text-[10px] font-mono text-stone-500">
+                              ID: {b.id.slice(0, 8)}
+                            </span>
+                            {(b as any).staff?.location_id &&
+                              b.location_id &&
+                              (b as any).staff.location_id !== b.location_id && (
+                                <span
+                                  className="inline-flex items-center gap-1 rounded bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-amber-300"
+                                  title="Assigned barber works at a different branch than this booking's location."
+                                >
+                                  <AlertTriangle className="h-3 w-3" />
+                                  Branch Mismatch ({locations.find((l) => l.id === (b as any).staff.location_id)?.name || (b as any).staff.location_id})
+                                </span>
+                              )}
                           </div>
 
                           {/* Customer info */}

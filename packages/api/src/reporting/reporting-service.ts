@@ -102,12 +102,14 @@ export class ReportingService {
         .select(`
           id, customer_id, staff_id, location_id, start_time, status, total_amount, created_at,
           service:services(name, price),
-          staff:staff(id, display_name)
+          staff:staff(id, display_name, location_id),
+          customer:profiles(full_name, email)
         `)
-        .eq('location_id', locationId)
         .order('created_at', { ascending: false });
 
-      const bookingList = bookings || [];
+      const bookingList = (bookings || []).filter(
+        (b: any) => b.location_id === locationId || b.staff?.location_id === locationId
+      );
       const distinctCustomers = new Set(bookingList.map((b) => b.customer_id).filter(Boolean));
       const customerCount = distinctCustomers.size;
 
@@ -174,11 +176,12 @@ export class ReportingService {
       for (const bk of bookingList.slice(0, 15)) {
         const svcName = (bk as any).service?.name || 'Haircut & Grooming';
         const barberName = (bk as any).staff?.display_name || 'Specialist Barber';
+        const custLabel = (bk as any).customer?.email || (bk as any).customer?.full_name || '';
         activityFeed.push({
           id: bk.id,
           type: 'booking',
           title: `${svcName} - ${barberName}`,
-          subtitle: `Booked for ${new Date(bk.start_time).toLocaleString('en-ZA', {
+          subtitle: `${custLabel ? `${custLabel} • ` : ''}Booked for ${new Date(bk.start_time).toLocaleString('en-ZA', {
             timeZone: 'Africa/Johannesburg',
             month: 'short',
             day: 'numeric',
@@ -363,13 +366,14 @@ export class ReportingService {
 
     const inStockCommerceRevenue = Math.max(0, commerceRevenue - preorderRevenue);
 
-    // 4. Fetch all bookings with staff & services
+    // 4. Fetch all bookings with staff, services & customer details
     const { data: bookings } = await admin
       .from('bookings')
       .select(`
         id, customer_id, staff_id, start_time, status, total_amount, created_at,
         service:services(name, price),
-        staff:staff(id, display_name)
+        staff:staff(id, display_name),
+        customer:profiles(full_name, email)
       `)
       .order('created_at', { ascending: false });
 
@@ -455,11 +459,12 @@ export class ReportingService {
     for (const bk of bookingList.slice(0, 10)) {
       const svcName = (bk as any).service?.name || 'Haircut & Grooming';
       const barberName = (bk as any).staff?.display_name || 'Master Barber';
+      const custLabel = (bk as any).customer?.email || (bk as any).customer?.full_name || '';
       activityFeed.push({
         id: bk.id,
         type: 'booking',
         title: `${svcName} - ${barberName}`,
-        subtitle: `Booked for ${new Date(bk.start_time).toLocaleString('en-ZA', {
+        subtitle: `${custLabel ? `${custLabel} • ` : ''}Booked for ${new Date(bk.start_time).toLocaleString('en-ZA', {
           timeZone: 'Africa/Johannesburg',
           month: 'short',
           day: 'numeric',
@@ -548,13 +553,16 @@ export class ReportingService {
     let filteredPayments = payments;
 
     if (locationId) {
-      // Find all booking IDs belonging to this location
+      // Find all booking IDs belonging to this location or assigned to staff at this location
       const { data: branchBookings } = await admin
         .from('bookings')
-        .select('id')
-        .eq('location_id', locationId);
+        .select('id, location_id, staff:staff(location_id)');
 
-      const branchBookingIds = new Set((branchBookings || []).map((b) => b.id));
+      const branchBookingIds = new Set(
+        (branchBookings || [])
+          .filter((b: any) => b.location_id === locationId || b.staff?.location_id === locationId)
+          .map((b: any) => b.id)
+      );
       filteredPayments = payments.filter((p) => branchBookingIds.has(p.related_id));
     }
 
@@ -573,7 +581,7 @@ export class ReportingService {
       }
     }
 
-    return payments.map((pay) => {
+    return filteredPayments.map((pay) => {
       const prof = profileMap.get(pay.user_id);
       return {
         ...pay,

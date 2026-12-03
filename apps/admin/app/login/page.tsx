@@ -5,7 +5,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import Image from 'next/image';
 import { ShieldAlert, ShieldCheck, Lock, ArrowRight, Key, Sparkles } from 'lucide-react';
 import { getSupabaseBrowserClient } from '@dissafyt/database';
-import { setActiveOperator } from '../../lib/operator';
+import { setActiveOperator, getCookieDomain } from '../../lib/operator';
 
 function AdminLoginContent() {
   const router = useRouter();
@@ -19,6 +19,8 @@ function AdminLoginContent() {
   const [errorMsg, setErrorMsg] = useState<string | null>(
     errorParam === 'unauthorized_role'
       ? 'Access Denied: Your account does not have platform administrative privileges.'
+      : errorParam === 'session_expired'
+      ? 'Your admin session expired. Please sign in again to load live dashboard data.'
       : null
   );
 
@@ -87,15 +89,16 @@ function AdminLoginContent() {
         console.warn('Failed to query staff location on login:', err);
       }
 
-      // Set cookie for Next.js edge middleware
+      // Set cookie for Next.js edge middleware consistently with domain support
       const maxAge = 60 * 60 * 24 * 7; // 7 days
-      document.cookie = `dissafyt_admin_token=${encodeURIComponent(token)}; path=/; max-age=${maxAge}; SameSite=Lax`;
-      document.cookie = `dissafyt_admin_email=${encodeURIComponent(userEmail)}; path=/; max-age=${maxAge}; SameSite=Lax`;
-      document.cookie = `dissafyt_admin_role=${encodeURIComponent(assignedRole)}; path=/; max-age=${maxAge}; SameSite=Lax`;
+      const domainPart = getCookieDomain();
+      document.cookie = `dissafyt_admin_token=${encodeURIComponent(token)}; path=/; max-age=${maxAge}; SameSite=Lax${domainPart}`;
+      document.cookie = `dissafyt_admin_email=${encodeURIComponent(userEmail)}; path=/; max-age=${maxAge}; SameSite=Lax${domainPart}`;
+      document.cookie = `dissafyt_admin_role=${encodeURIComponent(assignedRole)}; path=/; max-age=${maxAge}; SameSite=Lax${domainPart}`;
       if (locationId) {
-        document.cookie = `dissafyt_admin_location_id=${encodeURIComponent(locationId)}; path=/; max-age=${maxAge}; SameSite=Lax`;
+        document.cookie = `dissafyt_admin_location_id=${encodeURIComponent(locationId)}; path=/; max-age=${maxAge}; SameSite=Lax${domainPart}`;
       } else {
-        document.cookie = `dissafyt_admin_location_id=; path=/; max-age=0; SameSite=Lax`;
+        document.cookie = `dissafyt_admin_location_id=; path=/; max-age=0; SameSite=Lax${domainPart}`;
       }
 
       // Update operator state
