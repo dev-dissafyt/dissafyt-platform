@@ -113,7 +113,8 @@ async function buildBookingScreenData(params: {
       time_slots: timeSlots,
       price_summary: priceSummary,
       slots_enabled: slotsEnabled,
-      error_message: errorMessage,
+      has_error: Boolean(errorMessage),
+      error_message: errorMessage || 'Please pick an open date and time slot.',
     },
   };
 }

@@ -69,9 +69,13 @@
           "type": "boolean",
           "__example__": true
         },
+        "has_error": {
+          "type": "boolean",
+          "__example__": false
+        },
         "error_message": {
           "type": "string",
-          "__example__": ""
+          "__example__": "Please pick an open date and time slot."
         }
       },
       "layout": {
@@ -144,6 +148,7 @@
           },
           {
             "type": "TextCaption",
+            "visible": "${data.has_error}",
             "text": "${data.error_message}"
           },
           {
