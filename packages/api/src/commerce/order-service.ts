@@ -6,6 +6,7 @@ import { EmailService } from '../notifications/email-service';
 import { WhatsAppService } from '../whatsapp/whatsapp-service';
 import { getCanonicalSiteUrl } from '../config/domains.config';
 import { BatchBudgetService } from './batch-budget-service';
+import { FounderPassService } from '../barbershop/founder-pass-service';
 
 export interface ShippingAddress {
   recipient_name: string;
@@ -282,11 +283,54 @@ export class OrderService {
       const shippingCost = fulfillmentChoice === 'studio_collection' ? 0 : (input.shipping_cost || 0);
 
       // Validate promo code authoritatively on the server (never trust client-sent discount_amount)
-      let discountAmount = 0;
+      let promoDiscountAmount = 0;
       const normalizedPromo = (input.promo_code || '').trim().toLowerCase();
       if (normalizedPromo === 'firstbuy26') {
-        discountAmount = 20.00; // Survey completion voucher: R20.00 OFF
+        promoDiscountAmount = 20.00; // Survey completion voucher: R20.00 OFF
       }
+
+      // Automatically apply Annual Cut Pass clothing discount (e.g., 10% off first 2 pieces)
+      let annualPassDiscountAmount = 0;
+      let annualPassDiscountItems = 0;
+      let annualPassId: string | null = null;
+      let annualPassNumber: string | null = null;
+      let annualPassDiscountPct = 0;
+
+      try {
+        const perk = await FounderPassService.getActiveAnnualPassDiscountPerk({
+          userId: userId !== GUEST_USER_ID ? userId : null,
+          email: recipientEmail || null,
+        });
+
+        if (perk.eligible && perk.passId && perk.remainingItems > 0) {
+          const expandedUnitPrices: number[] = [];
+          for (const item of orderItemsToInsert) {
+            const qty = Math.max(0, Number(item.quantity) || 0);
+            for (let i = 0; i < qty; i++) {
+              expandedUnitPrices.push(Number(item.unit_price) || 0);
+            }
+          }
+          const calc = FounderPassService.calculateApparelDiscount(
+            expandedUnitPrices,
+            perk.discountPct,
+            perk.remainingItems
+          );
+          if (calc.discountAmount > 0 && calc.discountedCount > 0) {
+            annualPassDiscountAmount = calc.discountAmount;
+            annualPassDiscountItems = calc.discountedCount;
+            annualPassId = perk.passId;
+            annualPassNumber = perk.passNumber || null;
+            annualPassDiscountPct = perk.discountPct;
+          }
+        }
+      } catch (perkErr) {
+        console.warn('[OrderService] Annual pass apparel perk check warning:', perkErr);
+      }
+
+      const discountAmount = Math.min(
+        orderSubtotal,
+        Math.round((promoDiscountAmount + annualPassDiscountAmount) * 100) / 100
+      );
 
       const grossTotal = orderSubtotal + shippingCost;
       const orderTotal = Math.max(0, grossTotal - discountAmount);
@@ -300,7 +344,17 @@ export class OrderService {
 
       const enrichedShippingAddress = {
         ...input.shipping_address,
-        ...(normalizedPromo ? { promo_code: normalizedPromo, discount_amount: discountAmount } : {}),
+        ...(normalizedPromo ? { promo_code: normalizedPromo, promo_discount_amount: promoDiscountAmount } : {}),
+        ...(annualPassDiscountAmount > 0
+          ? {
+              annual_pass_id: annualPassId,
+              annual_pass_number: annualPassNumber,
+              annual_pass_discount_pct: annualPassDiscountPct,
+              annual_pass_discount_items: annualPassDiscountItems,
+              annual_pass_discount_amount: annualPassDiscountAmount,
+            }
+          : {}),
+        ...(discountAmount > 0 ? { discount_amount: discountAmount } : {}),
       };
 
       try {
@@ -354,6 +408,13 @@ export class OrderService {
 
       if (!order) {
         return { success: false, error: 'Database order persistence failed. Please try again.' };
+      }
+
+      // Consume Annual Cut Pass discounted piece allowance once the order is persisted
+      if (annualPassId && annualPassDiscountItems > 0) {
+        await FounderPassService.consumeAnnualPassDiscountItems(annualPassId, annualPassDiscountItems).catch((err) =>
+          console.warn('[OrderService] Failed updating annual pass discount counter:', err)
+        );
       }
 
       // 3. Insert items into order_items
@@ -1091,6 +1152,21 @@ export class OrderService {
             console.error(`Failed to restock variant ${item.variant_id}:`, restockErr);
           }
         }
+      }
+    }
+
+    // Release Annual Cut Pass apparel discount pieces if an order is cancelled or refunded
+    if (
+      (status === 'cancelled' || status === 'refunded') &&
+      previousStatus !== 'cancelled' &&
+      previousStatus !== 'refunded'
+    ) {
+      const passId = (order.shipping_address as any)?.annual_pass_id;
+      const usedCount = Number((order.shipping_address as any)?.annual_pass_discount_items || 0);
+      if (passId && usedCount > 0) {
+        await FounderPassService.releaseAnnualPassDiscountItems(passId, usedCount).catch((err) =>
+          console.warn('[OrderService] Failed releasing annual pass discount pieces:', err)
+        );
       }
     }
 

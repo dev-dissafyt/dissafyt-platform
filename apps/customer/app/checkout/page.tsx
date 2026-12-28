@@ -46,12 +46,55 @@ export default function CheckoutPage() {
   const [promoError, setPromoError] = useState<string | null>(null);
   const [promoSuccessMsg, setPromoSuccessMsg] = useState<string | null>(null);
 
+  // Automatic Annual Cut Pass apparel perk (e.g., 10% off first 2 pieces)
+  const [annualPassPerk, setAnnualPassPerk] = useState<{
+    eligible: boolean;
+    passNumber?: string;
+    discountPct: number;
+    remainingItems: number;
+    maxItems: number;
+  } | null>(null);
+
   // Frictionless Pre-Order Accumulation & Payable Calculations
   const hasPreorderItems = cart.some((i) => i.isPreorder);
   const inStockItems = cart.filter((i) => !i.isPreorder);
   const preorderItems = cart.filter((i) => i.isPreorder);
   const inStockSubtotal = inStockItems.reduce((acc, item) => acc + (item.price * item.quantity), 0);
-  const totalPayableToday = Math.max(0, inStockSubtotal - promoDiscount);
+
+  // Preview exact highest-priced eligible unit discount (recomputed authoritatively server-side on order creation)
+  const annualPassCalc = (() => {
+    if (!annualPassPerk?.eligible || annualPassPerk.remainingItems <= 0 || annualPassPerk.discountPct <= 0) {
+      return { discountAmount: 0, discountedCount: 0 };
+    }
+    const expanded: number[] = [];
+    for (const item of cart) {
+      for (let i = 0; i < item.quantity; i++) expanded.push(Number(item.price) || 0);
+    }
+    const top = expanded.sort((a, b) => b - a).slice(0, annualPassPerk.remainingItems);
+    const discountAmount =
+      Math.round(
+        top.reduce((sum, p) => sum + Math.round(p * (annualPassPerk.discountPct / 100) * 100) / 100, 0) * 100
+      ) / 100;
+    return { discountAmount, discountedCount: top.length };
+  })();
+
+  const inStockPassDiscount = (() => {
+    if (!annualPassPerk?.eligible || annualPassPerk.remainingItems <= 0 || annualPassPerk.discountPct <= 0) {
+      return 0;
+    }
+    const expanded: number[] = [];
+    for (const item of inStockItems) {
+      for (let i = 0; i < item.quantity; i++) expanded.push(Number(item.price) || 0);
+    }
+    const top = expanded.sort((a, b) => b - a).slice(0, annualPassPerk.remainingItems);
+    return (
+      Math.round(
+        top.reduce((sum, p) => sum + Math.round(p * (annualPassPerk.discountPct / 100) * 100) / 100, 0) * 100
+      ) / 100
+    );
+  })();
+
+  const totalPayableToday = Math.max(0, inStockSubtotal - promoDiscount - inStockPassDiscount);
   const preorderReservationValue = preorderItems.reduce((acc, item) => acc + (item.price * item.quantity), 0);
   const isPurePreorder = hasPreorderItems && inStockItems.length === 0;
 
@@ -126,6 +169,38 @@ export default function CheckoutPage() {
     }
     prefillUser();
   }, []);
+
+  // Automatically check Annual Cut Pass apparel discount eligibility whenever email/session is known
+  useEffect(() => {
+    const trimmedEmail = recipientEmail.trim().toLowerCase();
+    if (!isAuthenticated && (!trimmedEmail || !trimmedEmail.includes('@'))) {
+      setAnnualPassPerk(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      try {
+        const supabase = getSupabaseBrowserClient();
+        const { data } = await supabase.auth.getSession();
+        const token = data?.session?.access_token;
+        const qs = trimmedEmail ? `?email=${encodeURIComponent(trimmedEmail)}` : '';
+        const res = await fetch(`/api/founders-pass/apparel-perk${qs}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok) return;
+        const perk = await res.json();
+        if (!cancelled) setAnnualPassPerk(perk);
+      } catch {
+        // non-blocking
+      }
+    }, 350);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [recipientEmail, isAuthenticated]);
 
   const loading = !isHydrated || profileLoading;
 
@@ -716,6 +791,20 @@ export default function CheckoutPage() {
                   <div className="flex justify-between text-sm text-emerald-400 font-medium">
                     <span>Voucher Discount ({appliedPromoCode})</span>
                     <span className="font-mono">- R {promoDiscount.toFixed(2)}</span>
+                  </div>
+                )}
+
+                {annualPassCalc.discountAmount > 0 && annualPassPerk?.eligible && (
+                  <div className="flex justify-between items-start gap-2 text-sm text-emerald-400 font-medium bg-emerald-950/30 border border-emerald-500/30 rounded-lg px-2.5 py-2">
+                    <div className="text-xs leading-snug">
+                      <div className="font-bold">
+                        Annual Cut Pass ({annualPassPerk.passNumber})
+                      </div>
+                      <div className="text-[11px] text-emerald-300/80">
+                        {annualPassPerk.discountPct}% off {annualPassCalc.discountedCount} of {annualPassPerk.remainingItems} remaining {annualPassPerk.remainingItems === 1 ? 'piece' : 'pieces'}
+                      </div>
+                    </div>
+                    <span className="font-mono shrink-0">- R {annualPassCalc.discountAmount.toFixed(2)}</span>
                   </div>
                 )}
 

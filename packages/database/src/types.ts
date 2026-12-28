@@ -493,6 +493,7 @@ export interface FounderPass {
   order_id?: string | null;
   notes?: string | null;
   pass_type?: 'founder' | 'annual_12' | 'annual_24';
+  apparel_discount_items_used?: number;
   expires_at: string;
   created_at: string;
   updated_at: string;

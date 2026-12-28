@@ -743,4 +743,146 @@ export class FounderPassService {
       console.warn('Failed to send cut redemption email:', err);
     }
   }
+
+  /**
+   * Computes remaining clothing-piece discount perk for an active Annual Cut Pass holder.
+   */
+  static async getActiveAnnualPassDiscountPerk(params: {
+    userId?: string | null;
+    email?: string | null;
+  }): Promise<{
+    eligible: boolean;
+    passId?: string;
+    passNumber?: string;
+    discountPct: number;
+    maxItems: number;
+    usedItems: number;
+    remainingItems: number;
+  }> {
+    const settings = await this.getCampaignSettings();
+    const discountPct = Number(settings.annual_apparel_discount_pct ?? 10);
+    const maxItems = Number(settings.annual_apparel_discount_items ?? 2);
+
+    if (discountPct <= 0 || maxItems <= 0) {
+      return { eligible: false, discountPct: 0, maxItems: 0, usedItems: 0, remainingItems: 0 };
+    }
+
+    const cleanEmail = (params.email || '').trim().toLowerCase();
+    if (!params.userId && !cleanEmail) {
+      return { eligible: false, discountPct, maxItems, usedItems: 0, remainingItems: 0 };
+    }
+
+    const admin = getSupabaseAdminClient();
+    const nowIso = new Date().toISOString();
+
+    let query = admin
+      .from('founder_passes')
+      .select('id, pass_number, pass_type, status, expires_at, apparel_discount_items_used, user_id, customer_email')
+      .in('pass_type', ['annual_12', 'annual_24'])
+      .eq('status', 'active')
+      .gt('expires_at', nowIso)
+      .order('created_at', { ascending: false });
+
+    if (params.userId && cleanEmail) {
+      query = query.or(`user_id.eq.${params.userId},customer_email.ilike.${cleanEmail}`);
+    } else if (params.userId) {
+      query = query.eq('user_id', params.userId);
+    } else {
+      query = query.ilike('customer_email', cleanEmail);
+    }
+
+    const { data: passes, error } = await query;
+    if (error || !passes || passes.length === 0) {
+      return { eligible: false, discountPct, maxItems, usedItems: 0, remainingItems: 0 };
+    }
+
+    // Pick the active pass that still has remaining discounted pieces
+    for (const p of passes) {
+      const usedItems = Number((p as any).apparel_discount_items_used || 0);
+      const remainingItems = Math.max(0, maxItems - usedItems);
+      if (remainingItems > 0) {
+        return {
+          eligible: true,
+          passId: p.id,
+          passNumber: p.pass_number,
+          discountPct,
+          maxItems,
+          usedItems,
+          remainingItems,
+        };
+      }
+    }
+
+    const first = passes[0];
+    return {
+      eligible: false,
+      passId: first.id,
+      passNumber: first.pass_number,
+      discountPct,
+      maxItems,
+      usedItems: Number((first as any).apparel_discount_items_used || 0),
+      remainingItems: 0,
+    };
+  }
+
+  /**
+   * Computes discount across the highest-priced `remainingItems` individual clothing units.
+   */
+  static calculateApparelDiscount(
+    unitPricesExpanded: number[],
+    discountPct: number,
+    remainingItems: number
+  ): { discountAmount: number; discountedCount: number } {
+    if (discountPct <= 0 || remainingItems <= 0 || unitPricesExpanded.length === 0) {
+      return { discountAmount: 0, discountedCount: 0 };
+    }
+
+    const sorted = [...unitPricesExpanded]
+      .filter((p) => Number.isFinite(p) && p > 0)
+      .sort((a, b) => b - a);
+    const eligiblePrices = sorted.slice(0, remainingItems);
+    const discountAmount = eligiblePrices.reduce(
+      (sum, price) => sum + Math.round(price * (discountPct / 100) * 100) / 100,
+      0
+    );
+
+    return {
+      discountAmount: Math.round(discountAmount * 100) / 100,
+      discountedCount: eligiblePrices.length,
+    };
+  }
+
+  static async consumeAnnualPassDiscountItems(passId: string, count: number): Promise<void> {
+    if (!passId || count <= 0) return;
+    const admin = getSupabaseAdminClient();
+    const { data: pass } = await admin
+      .from('founder_passes')
+      .select('apparel_discount_items_used')
+      .eq('id', passId)
+      .maybeSingle();
+
+    if (!pass) return;
+    const nextUsed = Number((pass as any).apparel_discount_items_used || 0) + count;
+    await admin
+      .from('founder_passes')
+      .update({ apparel_discount_items_used: nextUsed, updated_at: new Date().toISOString() })
+      .eq('id', passId);
+  }
+
+  static async releaseAnnualPassDiscountItems(passId: string, count: number): Promise<void> {
+    if (!passId || count <= 0) return;
+    const admin = getSupabaseAdminClient();
+    const { data: pass } = await admin
+      .from('founder_passes')
+      .select('apparel_discount_items_used')
+      .eq('id', passId)
+      .maybeSingle();
+
+    if (!pass) return;
+    const nextUsed = Math.max(0, Number((pass as any).apparel_discount_items_used || 0) - count);
+    await admin
+      .from('founder_passes')
+      .update({ apparel_discount_items_used: nextUsed, updated_at: new Date().toISOString() })
+      .eq('id', passId);
+  }
 }
