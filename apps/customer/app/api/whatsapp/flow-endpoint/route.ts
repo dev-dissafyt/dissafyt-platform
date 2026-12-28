@@ -1,9 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { FlowCrypto, BarbershopService, PayfastService, WhatsAppService, AuditService, WHATSAPP_FLOW_ID } from '@dissafyt/api';
+import { FlowCrypto, BarbershopService, PayfastService, WhatsAppService, AuditService, WHATSAPP_FLOW_ID, GUEST_USER_ID } from '@dissafyt/api';
 import { getSupabaseAdminClient } from '@dissafyt/database';
 
-const GUEST_USER_ID = '00000000-0000-0000-0000-000000000001';
-const CURTIS_PHONE = process.env.ADMIN_ALERT_PHONE || '27818082570';
+const CURTIS_PHONE = process.env.ADMIN_ALERT_PHONE || process.env.HUMAN_WHATSAPP_NUMBER || '27818082570';
 
 /**
  * GET /api/whatsapp/flow-endpoint
@@ -210,7 +209,7 @@ export async function POST(request: NextRequest) {
             const createPromise = admin.auth.admin.createUser({
               email,
               password,
-              email_confirm: true,
+              email_confirm: false,
               user_metadata: { full_name: fullName },
             });
             const timeoutPromise = new Promise<{ data: any; error: any }>((_, reject) =>

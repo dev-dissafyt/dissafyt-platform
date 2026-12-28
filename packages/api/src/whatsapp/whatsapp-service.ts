@@ -1,6 +1,7 @@
 import { getSupabaseAdminClient } from '@dissafyt/database';
 import { AuditService } from '../audit/audit-service';
 import { getCanonicalSiteUrl } from '../config/domains.config';
+import { WhatsAppSessionService } from './session-service';
 
 export const WHATSAPP_FLOW_ID = process.env.WHATSAPP_FLOW_ID || '4355963527988248';
 export const WHATSAPP_SIGNUP_FLOW_ID = process.env.WHATSAPP_SIGNUP_FLOW_ID || WHATSAPP_FLOW_ID;
@@ -93,17 +94,65 @@ export class WhatsAppService {
       });
 
       const data = await res.json();
+      const targetPhone = payload?.to || '';
+      const msgType = payload?.type || 'unknown';
+      const bodyPreview =
+        payload?.text?.body ||
+        payload?.interactive?.body?.text ||
+        (payload?.template?.name ? `template:${payload.template.name}` : msgType);
+
       if (!res.ok || data.error) {
         const errorCode = typeof data.error?.code === 'number' ? data.error.code : undefined;
+        const errorMsg = data.error?.message || `WhatsApp API error (${res.status})`;
         console.error('Meta WhatsApp API error response:', data);
+
+        if (targetPhone && msgType !== 'read_receipt') {
+          WhatsAppSessionService.logMessage({
+            phone: targetPhone,
+            direction: 'outbound',
+            message_type: msgType,
+            body: bodyPreview,
+            status: 'failed',
+            error_code: errorCode ?? res.status,
+            error_message: errorMsg,
+          }).catch(() => {});
+
+          AuditService.recordLog({
+            actor_id: null,
+            actor_email: 'system@whatsapp.dissafyt.com',
+            actor_role: 'system',
+            action: 'whatsapp.api_send_error',
+            entity_type: 'whatsapp_conversation',
+            entity_id: targetPhone,
+            entity_name: msgType,
+            changes: {
+              http_status: res.status,
+              error_code: errorCode,
+              error_message: errorMsg,
+              error_subcode: data.error?.error_subcode,
+            },
+          }).catch(() => {});
+        }
+
         return {
           success: false,
           errorCode,
-          error: data.error?.message || `WhatsApp API error (${res.status})`,
+          error: errorMsg,
         };
       }
 
       const messageId = data.messages?.[0]?.id;
+      if (targetPhone && messageId && payload?.status !== 'read') {
+        WhatsAppSessionService.logMessage({
+          phone: targetPhone,
+          direction: 'outbound',
+          meta_message_id: messageId,
+          message_type: msgType,
+          body: bodyPreview,
+          status: 'sent',
+        }).catch(() => {});
+      }
+
       return { success: true, messageId };
     } catch (err: any) {
       console.error('Meta WhatsApp API fetch error:', err);
@@ -639,27 +688,40 @@ export class WhatsAppService {
   }
 
   /**
-   * Sends the primary Interactive Main Menu for greeting and self-service.
+   * Sends the primary Interactive List Menu for reliable self-service inside WhatsApp
+   * (no fragile external Meta Flow dependency required).
    */
   static async sendMainMenu(to: string, userName = 'there'): Promise<WhatsAppSendResult> {
     const body = [
       `🔥 *WELCOME TO DISSAFYT & ACE OF FYT*`,
       ``,
-      `Hi *${userName}*, welcome to our WhatsApp concierge.`,
-      ``,
-      `Reserve your chair, manage appointments, sign in, or chat directly with master barber Curtis Lee.`,
+      `Hi *${userName}*, tap *Open Menu* below to book a cut, check your appointment, pay via PayFast, link/verify your account, or reach Curtis.`,
     ].join('\n');
 
-    return this.sendInteractiveButtons(
+    return this.sendInteractiveList(
       to,
       body,
+      'Open Menu',
       [
-        { id: 'btn_book_flow', title: '✂️ Book Haircut' },
-        { id: 'btn_support', title: '🆘 Appointment Help' },
-        { id: 'btn_signup_flow', title: '👤 Join / Sign-In' },
+        {
+          title: 'Barbershop & Booking',
+          rows: [
+            { id: 'menu_book', title: '✂️ Book Haircut', description: 'Pick branch, service, date & time slot' },
+            { id: 'menu_bookings', title: '📅 My Bookings', description: 'View, reschedule, cancel or pay' },
+            { id: 'menu_locations', title: '📍 Studios & Hours', description: 'Branch addresses, hours & maps' },
+          ],
+        },
+        {
+          title: 'Account & Support',
+          rows: [
+            { id: 'menu_account', title: '👤 Account / Verify', description: 'Link & verify your email with WhatsApp' },
+            { id: 'menu_pay', title: '💳 PayFast Pay-Me', description: 'Get a secure payment link right here' },
+            { id: 'menu_curtis', title: '💬 Talk with Curtis', description: 'Chat directly with studio concierge' },
+          ],
+        },
       ],
-      'Dissafyt Flagship Cape Town',
-      'Ace of Fyt Guild'
+      'Dissafyt Concierge',
+      'Ace of Fyt • Cape Town'
     );
   }
 

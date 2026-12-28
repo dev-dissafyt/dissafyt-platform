@@ -2,18 +2,365 @@ import { NextRequest, NextResponse } from 'next/server';
 import {
   WhatsAppService,
   WhatsAppStatusEvent,
+  WhatsAppSessionService,
+  VerificationService,
   DEFAULT_VERIFY_TOKEN,
   WHATSAPP_FLOW_ID,
   BarbershopService,
   AuditService,
   GUEST_USER_ID,
   FlowCrypto,
+  getCanonicalSiteUrl,
 } from '@dissafyt/api';
 import { getSupabaseAdminClient } from '@dissafyt/database';
 
 export const dynamic = 'force-dynamic';
 
 const CURTIS_PHONE = process.env.ADMIN_ALERT_PHONE || process.env.HUMAN_WHATSAPP_NUMBER || '27818082570';
+
+const DAY_KEYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'] as const;
+
+function buildUpcomingOpenDates(operatingHours?: Record<string, any> | null, count = 7): { id: string; title: string; description: string }[] {
+  const rows: { id: string; title: string; description: string }[] = [];
+  const nowSast = new Date(Date.now() + 2 * 60 * 60 * 1000);
+
+  for (let offset = 0; offset < 21 && rows.length < count; offset++) {
+    const candidate = new Date(nowSast.getTime() + offset * 24 * 60 * 60 * 1000);
+    const yyyy = candidate.getUTCFullYear();
+    const mm = String(candidate.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(candidate.getUTCDate()).padStart(2, '0');
+    const dateKey = `${yyyy}-${mm}-${dd}`;
+    const dayName = DAY_KEYS[candidate.getUTCDay()];
+    const dayRule = operatingHours?.[dayName];
+
+    if (dayRule?.is_closed === true) continue;
+
+    // Skip "Today" if already past 18:00 SAST
+    if (offset === 0 && nowSast.getUTCHours() >= 18) continue;
+
+    const label = candidate.toLocaleDateString('en-ZA', {
+      timeZone: 'UTC',
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+    });
+    const hoursDesc = dayRule?.open && dayRule?.close ? `${dayRule.open} – ${dayRule.close} SAST` : 'Open slots';
+
+    rows.push({
+      id: `date:${dateKey}`,
+      title: offset === 0 ? `Today (${label})` : offset === 1 ? `Tomorrow (${label})` : label,
+      description: hoursDesc,
+    });
+  }
+
+  return rows;
+}
+
+function formatBookingDateTime(iso: string): string {
+  return new Date(iso).toLocaleString('en-ZA', {
+    timeZone: 'Africa/Johannesburg',
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+async function sendBranchPicker(to: string, header = 'Select Studio Branch'): Promise<void> {
+  const locations = (await BarbershopService.listLocations()).filter((l) => l.is_active !== false);
+
+  if (locations.length === 0) {
+    await WhatsAppService.sendTextMessage(to, '⚠️ No active studio branches found right now. Please try again shortly.');
+    return;
+  }
+
+  if (locations.length === 1) {
+    await sendServicePicker(to, locations[0].id);
+    return;
+  }
+
+  await WhatsAppService.sendInteractiveList(
+    to,
+    `📍 *Step 1 of 4 — Choose Your Branch*\n\nEach studio has its own barbers, hours, and service pricing:`,
+    'Pick Branch',
+    [
+      {
+        title: 'Dissafyt Studios',
+        rows: locations.slice(0, 10).map((loc) => ({
+          id: `loc:${loc.id}`,
+          title: loc.name.slice(0, 24),
+          description: `${loc.address}${loc.city ? ', ' + loc.city : ''}`.slice(0, 72),
+        })),
+      },
+    ],
+    header
+  );
+}
+
+async function sendServicePicker(to: string, locationId: string): Promise<void> {
+  const [locations, services] = await Promise.all([
+    BarbershopService.listLocations(),
+    BarbershopService.listServices(locationId),
+  ]);
+  const branch = locations.find((l) => l.id === locationId) || locations[0];
+  const activeServices = services.filter((s) => s.is_active && !s.is_subscription);
+
+  if (!branch || activeServices.length === 0) {
+    await WhatsAppService.sendTextMessage(to, '⚠️ No services available at that branch right now.');
+    await WhatsAppService.sendMainMenu(to);
+    return;
+  }
+
+  await WhatsAppSessionService.updateSession(to, {
+    state: 'booking_select_service',
+    context: {
+      locationId: branch.id,
+      locationName: branch.name,
+      locationAddress: branch.address,
+      googleMapsUrl: branch.google_maps_url || '',
+      adminFeePct: Number((branch as any).admin_fee_pct ?? 5),
+    },
+  });
+
+  await WhatsAppService.sendInteractiveList(
+    to,
+    `✂️ *Step 2 of 4 — Pick Service*\n\nStudio: *${branch.name}*\nPrices shown below are specific to this branch (a ${Number((branch as any).admin_fee_pct ?? 5)}% platform fee applies to online PayFast bookings).`,
+    'Pick Service',
+    [
+      {
+        title: 'Available Services',
+        rows: activeServices.slice(0, 10).map((svc) => ({
+          id: `svc:${svc.id}`,
+          title: svc.name.slice(0, 24),
+          description: `R ${Number(svc.price).toFixed(2)} • ${svc.duration_minutes || 45} mins`,
+        })),
+      },
+    ],
+    'Choose Service'
+  );
+}
+
+async function sendStudiosInfo(to: string): Promise<void> {
+  const locations = (await BarbershopService.listLocations()).filter((l) => l.is_active !== false);
+  const blocks = locations.map((loc) =>
+    [
+      `💈 *${loc.name}*`,
+      `📍 ${loc.address}${loc.city ? ', ' + loc.city : ''}`,
+      loc.operating_hours_display ? `⏰ ${loc.operating_hours_display}` : null,
+      loc.phone ? `📞 ${loc.phone}` : null,
+      loc.google_maps_url ? `🗺️ ${loc.google_maps_url}` : null,
+    ]
+      .filter(Boolean)
+      .join('\n')
+  );
+
+  await WhatsAppService.sendInteractiveButtons(
+    to,
+    `📍 *DISSAFYT & ACE OF FYT STUDIOS*\n\n${blocks.join('\n\n')}`,
+    [
+      { id: 'menu_book', title: '✂️ Book Haircut' },
+      { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+    ],
+    'Studios & Hours'
+  );
+}
+
+async function handleBookingsLookup(to: string, senderName: string, profileId: string | null): Promise<void> {
+  const admin = getSupabaseAdminClient();
+  let query = admin
+    .from('bookings')
+    .select('*, service:services(*), staff:staff(*)')
+    .neq('status', 'cancelled')
+    .gte('start_time', new Date().toISOString())
+    .order('start_time', { ascending: true })
+    .limit(1);
+
+  if (profileId) {
+    query = query.or(`customer_id.eq.${profileId},notes.ilike.%${to}%`);
+  } else {
+    query = query.ilike('notes', `%${to}%`);
+  }
+
+  const { data: bookings } = await query;
+  const activeBooking = bookings?.[0];
+
+  if (!activeBooking) {
+    await WhatsAppService.sendSupportOverview(to, senderName, undefined);
+    return;
+  }
+
+  const locations = await BarbershopService.listLocations();
+  const branch = locations.find((l) => l.id === activeBooking.location_id);
+  const isUnpaid = activeBooking.payment_status !== 'paid' && Number(activeBooking.total_amount || 0) > 0;
+  const buttons: { id: string; title: string }[] = [
+    { id: `btn_reschedule_${activeBooking.id}`, title: '🔄 Reschedule' },
+    { id: `btn_cancel_${activeBooking.id}`, title: '❌ Cancel Booking' },
+    isUnpaid
+      ? { id: `btn_pay_${activeBooking.id}`, title: '💳 Pay Now' }
+      : { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+  ];
+
+  const body = [
+    `💈 *YOUR UPCOMING APPOINTMENT*`,
+    ``,
+    `• *Ref:* \`${activeBooking.id.slice(0, 8)}\``,
+    `• *Studio:* ${branch?.name || 'Dissafyt Studio'}`,
+    `• *Service:* ${activeBooking.service?.name || 'Haircut'}`,
+    `• *Barber:* ${activeBooking.staff?.display_name || 'Assigned Barber'}`,
+    `• *Time:* ${formatBookingDateTime(activeBooking.start_time)} SAST`,
+    `• *Status:* ${activeBooking.status === 'confirmed' ? '✅ Confirmed' : activeBooking.status}`,
+    `• *Payment:* ${activeBooking.payment_status === 'paid' ? '✅ Paid' : `R ${Number(activeBooking.total_amount || 0).toFixed(2)} due`}`,
+    ``,
+    `Choose an option below:`,
+  ].join('\n');
+
+  await WhatsAppService.sendInteractiveButtons(to, body, buttons, 'My Booking', 'Ace of Fyt');
+}
+
+async function handleAccountMenu(
+  to: string,
+  senderName: string,
+  profile: any
+): Promise<void> {
+  const siteUrl = getCanonicalSiteUrl();
+
+  if (profile && profile.email_verified_at && profile.phone_verified_at) {
+    await WhatsAppService.sendInteractiveButtons(
+      to,
+      [
+        `👤 *YOUR DISSAFYT ACCOUNT*`,
+        ``,
+        `• *Name:* ${profile.full_name || senderName}`,
+        `• *Email:* ${profile.email} ✅ Verified`,
+        `• *WhatsApp:* +${to} ✅ Verified`,
+        ``,
+        `Manage orders, Cuts & VIP membership online:`,
+        `${siteUrl}/account`,
+      ].join('\n'),
+      [
+        { id: 'menu_book', title: '✂️ Book Haircut' },
+        { id: 'menu_bookings', title: '📅 My Bookings' },
+        { id: 'menu_pay', title: '💳 PayFast Link' },
+      ],
+      'Verified Member'
+    );
+    return;
+  }
+
+  await WhatsAppSessionService.updateSession(to, {
+    state: 'auth_awaiting_email',
+    context: { pendingName: senderName },
+  });
+
+  await WhatsAppService.sendTextMessage(
+    to,
+    [
+      `🔐 *LINK & VERIFY YOUR DISSAFYT ACCOUNT*`,
+      ``,
+      `Because you're messaging us from *+${to}*, your WhatsApp number is already reachable.`,
+      ``,
+      `Please reply with your *email address* (existing or new). We'll email you a 6-digit verification code so both your email and WhatsApp are verified before we send receipts & reminders.`,
+      ``,
+      `_Reply *menu* anytime to cancel._`,
+    ].join('\n')
+  );
+}
+
+async function handlePayMenu(to: string, senderName: string, profileId: string | null, bookingId?: string): Promise<void> {
+  const admin = getSupabaseAdminClient();
+  let booking: any = null;
+
+  if (bookingId) {
+    const { data } = await admin
+      .from('bookings')
+      .select('*, service:services(*)')
+      .eq('id', bookingId)
+      .maybeSingle();
+    booking = data;
+  } else {
+    let query = admin
+      .from('bookings')
+      .select('*, service:services(*)')
+      .neq('status', 'cancelled')
+      .neq('payment_status', 'paid')
+      .gte('start_time', new Date().toISOString())
+      .order('start_time', { ascending: true })
+      .limit(1);
+
+    if (profileId) {
+      query = query.or(`customer_id.eq.${profileId},notes.ilike.%${to}%`);
+    } else {
+      query = query.ilike('notes', `%${to}%`);
+    }
+    const { data } = await query;
+    booking = data?.[0];
+  }
+
+  const siteUrl = getCanonicalSiteUrl();
+  if (booking && Number(booking.total_amount || 0) > 0) {
+    const payUrl = WhatsAppService.generatePayMeLink({
+      bookingId: booking.id,
+      amount: Number(booking.total_amount),
+      itemName: `Ace of Fyt: ${booking.service?.name || 'Appointment'}`,
+      customerPhone: to,
+      customerName: senderName,
+    });
+
+    await WhatsAppService.sendInteractiveButtons(
+      to,
+      [
+        `💳 *PAYFAST LINK — BOOKING \`${booking.id.slice(0, 8)}\`*`,
+        ``,
+        `• *Service:* ${booking.service?.name || 'Haircut'}`,
+        `• *Amount Due:* R ${Number(booking.total_amount).toFixed(2)}`,
+        ``,
+        `👉 Pay securely (Card / Instant EFT / SnapScan):`,
+        `${payUrl}`,
+      ].join('\n'),
+      [
+        { id: 'menu_bookings', title: '📅 View Booking' },
+        { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+      ],
+      'Secure Checkout'
+    );
+    return;
+  }
+
+  const defaultPayLink = WhatsAppService.generatePayMeLink({
+    amount: 120,
+    itemName: 'Ace of Fyt Haircut',
+    customerPhone: to,
+    customerName: senderName,
+  });
+
+  await WhatsAppService.sendInteractiveButtons(
+    to,
+    [
+      `💳 *DISSAFYT PAYFAST OPTIONS*`,
+      ``,
+      `We didn't find an unpaid upcoming booking linked to this number.`,
+      ``,
+      `• *Quick R120 Haircut Link:* ${defaultPayLink}`,
+      `• *Book + Cut Packs Online:* ${siteUrl}/book`,
+      `• *Orders & Membership:* ${siteUrl}/account`,
+    ].join('\n'),
+    [
+      { id: 'menu_book', title: '✂️ Book Haircut' },
+      { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+    ],
+    'PayFast Pay-Me'
+  );
+}
+
+async function alertCurtis(to: string, senderName: string, message: string): Promise<void> {
+  if (CURTIS_PHONE && CURTIS_PHONE !== to) {
+    await WhatsAppService.sendTextMessage(CURTIS_PHONE, message).catch((err) =>
+      console.warn('[WhatsApp Webhook] Failed alerting Curtis:', err)
+    );
+  }
+}
 
 /**
  * GET /api/whatsapp/webhook
@@ -35,13 +382,14 @@ export async function GET(request: NextRequest) {
     });
   }
 
-  console.warn('WhatsApp webhook verification mismatch. Expected:', configuredToken, 'Received:', token);
+  console.warn('WhatsApp webhook verification mismatch.');
   return new Response('Forbidden: Verification token mismatch', { status: 403 });
 }
 
 /**
  * POST /api/whatsapp/webhook
- * Handles incoming WhatsApp events, interactive buttons, WhatsApp Flow responses, and client messages.
+ * Handles Meta status receipts, native multi-step interactive booking & verification chat flows,
+ * legacy Meta Flow replies, and smart client-to-Curtis concierge forwarding.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -61,15 +409,22 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Invalid JSON payload' }, { status: 400 });
     }
 
-    // Check if this is a WhatsApp status update or message event
     const entry = body.entry?.[0];
     const changes = entry?.changes?.[0];
     const value = changes?.value;
 
-    // Digest outbound delivery status webhooks (sent, delivered, read, failed)
+    // 2. Digest outbound delivery status receipts (sent, delivered, read, failed)
     if (Array.isArray(value?.statuses) && value.statuses.length > 0) {
       const statuses = value.statuses as WhatsAppStatusEvent[];
       for (const st of statuses) {
+        const firstErr = st.errors?.[0];
+        await WhatsAppSessionService.updateDeliveryStatus(
+          st.id,
+          st.status,
+          firstErr?.code ?? null,
+          firstErr ? `${firstErr.title}${firstErr.message ? `: ${firstErr.message}` : ''}` : null
+        );
+
         if (st.status === 'failed') {
           console.warn(`[WhatsApp Delivery Failed] Message ${st.id} -> ${st.recipient_id}:`, st.errors);
           await AuditService.recordLog({
@@ -95,25 +450,23 @@ export async function POST(request: NextRequest) {
       }
     }
 
-    // Acknowledge receipt immediately as required by Meta (within 3 seconds)
     if (!value?.messages || value.messages.length === 0) {
       return NextResponse.json({ status: 'ignored' }, { status: 200 });
     }
 
     const message = value.messages[0];
     const contact = value.contacts?.[0];
-    const fromPhone = message.from; // e.g. "27821234567"
+    const fromPhone = message.from;
     const senderName = contact?.profile?.name || 'Valued Client';
     const messageType = message.type;
 
     console.log(`[WhatsApp Inbound] From: ${fromPhone} (${senderName}), Type: ${messageType}`);
 
-    // Mark message as read immediately per Meta v23.0 best practices
+    // Mark message read immediately (blue double-ticks)
     if (message.id) {
       WhatsAppService.markMessageAsRead(message.id).catch(() => {});
     }
 
-    // Digest inbound payload into Audit Logs so every message to the business number is recorded
     const inboundSummary =
       messageType === 'text'
         ? message.text?.body || ''
@@ -125,7 +478,17 @@ export async function POST(request: NextRequest) {
             ? message.button?.text || message.button?.payload || 'Template Quick Reply'
             : `[${messageType} message]`;
 
-    await AuditService.recordLog({
+    // Persist inbound message in ledger & audit log
+    WhatsAppSessionService.logMessage({
+      phone: fromPhone,
+      direction: 'inbound',
+      meta_message_id: message.id || null,
+      message_type: messageType,
+      body: inboundSummary,
+      status: 'received',
+    }).catch(() => {});
+
+    AuditService.recordLog({
       actor_id: null,
       actor_email: `${fromPhone}@whatsapp.dissafyt.com`,
       actor_role: 'customer',
@@ -141,437 +504,70 @@ export async function POST(request: NextRequest) {
       },
     }).catch((err) => console.warn('[WhatsApp Webhook] Inbound audit digest warning:', err));
 
+    // Load linked profile & persistent session state
+    const [profile, session] = await Promise.all([
+      VerificationService.findProfileByPhone(fromPhone),
+      WhatsAppSessionService.getSession(fromPhone),
+    ]);
+
+    const effectiveProfileId = profile?.id || session.profile_id || null;
+    WhatsAppSessionService.updateSession(fromPhone, {
+      touchInbound: true,
+      ...(profile?.id && !session.profile_id ? { profile_id: profile.id } : {}),
+    }).catch(() => {});
+
     // =========================================================================
-    // CASE 1: WhatsApp Flow Submission (interactive.nfm_reply)
+    // CASE 1: Native Interactive List Reply OR Button Reply
     // =========================================================================
-    if (messageType === 'interactive' && message.interactive?.type === 'nfm_reply') {
-      const nfmReply = message.interactive.nfm_reply;
-      let flowData: Record<string, any> = {};
+    const actionId: string | null =
+      messageType === 'interactive' && message.interactive?.type === 'list_reply'
+        ? message.interactive.list_reply?.id || null
+        : messageType === 'interactive' && message.interactive?.type === 'button_reply'
+          ? message.interactive.button_reply?.id || null
+          : null;
 
-      try {
-        flowData = JSON.parse(nfmReply.response_json || '{}');
-      } catch (parseErr) {
-        console.warn('Failed to parse flow response_json:', nfmReply.response_json);
+    if (actionId) {
+      // --- Main Menu / Legacy Button Aliases ---
+      if (actionId === 'menu_book' || actionId === 'btn_book_flow' || actionId === 'btn_book') {
+        await sendBranchPicker(fromPhone);
+        return NextResponse.json({ status: 'branch_picker_sent' }, { status: 200 });
       }
 
-      console.log('[WhatsApp Flow Submitted]', flowData);
-
-      const actionType = flowData.action_type || '';
-
-      // -----------------------------------------------------------------------
-      // SUB-CASE 1A: MEMBER SIGN-UP / SIGN-IN FLOW SUBMISSION
-      // -----------------------------------------------------------------------
-      if (
-        actionType === 'sign_up' ||
-        actionType === 'sign_in' ||
-        flowData.status === 'registered' ||
-        flowData.status === 'signed_in' ||
-        flowData.first_name ||
-        flowData.confirm_password
-      ) {
-        const clientName = flowData.name || flowData.first_name || senderName;
-        await WhatsAppService.sendInteractiveButtons(
-          fromPhone,
-          `🎉 *WELCOME TO THE DISSAFYT GUILD, ${clientName.toUpperCase()}!*\n\n` +
-          `Your membership profile is active and linked to WhatsApp (+${fromPhone}).\n\n` +
-          `Enjoy priority appointment booking, member perks, and direct concierge access to master barber Curtis Lee.`,
-          [
-            { id: 'btn_book_flow', title: '✂️ Book Haircut' },
-            { id: 'btn_support', title: '🆘 Appointment Help' },
-            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-          ],
-          'Account Active',
-          'Ace of Fyt Guild'
-        );
-
-        await AuditService.recordLog({
-          actor_email: `whatsapp:${fromPhone}`,
-          actor_role: 'customer',
-          action: 'whatsapp.flow_auth_completed',
-          entity_type: 'profile',
-          entity_id: fromPhone,
-          changes: { flowData },
-        });
-
-        return NextResponse.json({ status: 'auth_flow_processed' }, { status: 200 });
+      if (actionId === 'menu_bookings' || actionId === 'btn_support') {
+        await handleBookingsLookup(fromPhone, senderName, effectiveProfileId);
+        return NextResponse.json({ status: 'bookings_sent' }, { status: 200 });
       }
 
-      // -----------------------------------------------------------------------
-      // SUB-CASE 1B: POST-HAIRCUT FEEDBACK FLOW SUBMISSION
-      // -----------------------------------------------------------------------
-      if (
-        actionType === 'feedback' ||
-        flowData.rating ||
-        flowData.status === 'feedback_received'
-      ) {
-        const rating = Number(flowData.rating) || 5;
-        const barber = flowData.barber || 'Curtis Lee';
-        const comments = flowData.comments || '';
-
-        await AuditService.recordLog({
-          actor_email: `whatsapp:${fromPhone}`,
-          actor_role: 'customer',
-          action: 'whatsapp.flow_feedback_completed',
-          entity_type: 'customer_review',
-          entity_id: fromPhone,
-          changes: { rating, barber, comments, flowData },
-        });
-
-        if (rating >= 4) {
-          await WhatsAppService.sendInteractiveButtons(
-            fromPhone,
-            `🌟 *THANK YOU FOR YOUR FEEDBACK!*\n\n` +
-            `We are thrilled you had an outstanding cut with *${barber}* at Ace of Fyt Cape Town!\n\n` +
-            `⭐⭐⭐⭐⭐ If you have 30 seconds, please drop a review on our Google Maps profile:\n` +
-            `👉 https://maps.google.com/?q=Dissafyt+Studio+Cape+Town\n\n` +
-            `🎁 *10% VIP Perk on Next Visit:* Use code *FYTVIP10* when booking!`,
-            [
-              { id: 'btn_book_flow', title: '✂️ Book Next Cut' },
-              { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-            ],
-            'Ace of Fyt Review',
-            'Dissafyt Platform'
-          );
-        } else {
-          await WhatsAppService.sendInteractiveButtons(
-            fromPhone,
-            `🙏 *THANK YOU FOR YOUR HONEST FEEDBACK*\n\n` +
-            `Hi *${senderName}*, at Dissafyt we hold our craft to the absolute highest standard. Curtis has been notified of your comments and will follow up with you personally to make sure your next cut is 100% dialled in.`,
-            [
-              { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-              { id: 'btn_support', title: '🆘 Appointment Help' },
-            ],
-            'We Hear You',
-            'Dissafyt Concierge'
-          );
-
-          try {
-            await WhatsAppService.sendTextMessage(
-              CURTIS_PHONE,
-              `🚨 *CRITICAL CLIENT REVIEW NOTIFICATION*\n\n` +
-              `• *Client:* ${senderName} (+${fromPhone})\n` +
-              `• *Rating:* ${rating}/5 Stars ⚠️\n` +
-              `• *Barber:* ${barber}\n` +
-              `• *Comments:* "${comments || 'No comment provided'}"\n\n` +
-              `👉 Chat with client to resolve: https://wa.me/${fromPhone}`
-            );
-          } catch (curtisErr) {
-            console.warn('Failed to notify Curtis of low rating:', curtisErr);
-          }
-        }
-
-        return NextResponse.json({ status: 'feedback_flow_processed' }, { status: 200 });
+      if (actionId === 'menu_account' || actionId === 'btn_signup_flow') {
+        await handleAccountMenu(fromPhone, senderName, profile);
+        return NextResponse.json({ status: 'account_menu_sent' }, { status: 200 });
       }
 
-      // -----------------------------------------------------------------------
-      // SUB-CASE 1C: SUPPORT / HELP FLOW SUBMISSION
-      // -----------------------------------------------------------------------
-      if (
-        actionType === 'support' ||
-        flowData.topic ||
-        flowData.status === 'ticket_created'
-      ) {
-        const topic = flowData.topic || 'General Support';
-        const details = flowData.details || '';
-        const bookingRef = flowData.booking_ref || 'N/A';
-
-        await AuditService.recordLog({
-          actor_email: `whatsapp:${fromPhone}`,
-          actor_role: 'customer',
-          action: 'whatsapp.flow_support_completed',
-          entity_type: 'support_ticket',
-          entity_id: fromPhone,
-          changes: { topic, details, bookingRef, flowData },
-        });
-
-        try {
-          await WhatsAppService.sendTextMessage(
-            CURTIS_PHONE,
-            `🆘 *CLIENT CONCIERGE HELP REQUEST*\n\n` +
-            `• *Client:* ${senderName} (+${fromPhone})\n` +
-            `• *Topic:* ${topic}\n` +
-            `• *Ref:* ${bookingRef}\n` +
-            `• *Details:* "${details}"\n\n` +
-            `👉 Chat with client: https://wa.me/${fromPhone}`
-          );
-        } catch (curtisErr) {
-          console.warn('Failed to notify Curtis of support request:', curtisErr);
-        }
-
-        await WhatsAppService.sendInteractiveButtons(
-          fromPhone,
-          `🆘 *SUPPORT REQUEST LOGGED*\n\n` +
-          `Hi *${senderName}*, your request regarding *${topic}* has been sent directly to Curtis Lee and our studio concierge.\n\n` +
-          `We will reply right here in WhatsApp shortly.`,
-          [
-            { id: 'btn_support', title: '📅 Check Booking' },
-            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-          ],
-          'Concierge Support',
-          'Ace of Fyt Studio'
-        );
-
-        return NextResponse.json({ status: 'support_flow_processed' }, { status: 200 });
+      if (actionId === 'menu_pay') {
+        await handlePayMenu(fromPhone, senderName, effectiveProfileId);
+        return NextResponse.json({ status: 'pay_menu_sent' }, { status: 200 });
       }
 
-      // -----------------------------------------------------------------------
-      // SUB-CASE 1D: HAIRCUT BOOKING FLOW SUBMISSION (DEFAULT)
-      // -----------------------------------------------------------------------
-      // 1. Resolve or create customer account in Supabase
-      const admin = getSupabaseAdminClient();
-      let customerId = GUEST_USER_ID;
-
-      // Look up existing customer by phone number
-      const { data: existingProfile } = await admin
-        .from('profiles')
-        .select('id, full_name, email')
-        .or(`phone.eq.${fromPhone},phone.eq.+${fromPhone}`)
-        .maybeSingle();
-
-      if (existingProfile) {
-        customerId = existingProfile.id;
+      if (actionId.startsWith('btn_pay_')) {
+        await handlePayMenu(fromPhone, senderName, effectiveProfileId, actionId.replace('btn_pay_', ''));
+        return NextResponse.json({ status: 'booking_pay_link_sent' }, { status: 200 });
       }
 
-      // 2. Resolve Service and Barber from Flow inputs or defaults
-      const services = await BarbershopService.listServices();
-      const activeServices = services.filter((s) => s.is_active && !s.is_subscription);
-      
-      let selectedService = activeServices.find(
-        (s) => s.id === flowData.service_id || s.name.toLowerCase() === (flowData.service || '').toLowerCase()
-      );
-      if (!selectedService && activeServices.length > 0) {
-        selectedService = activeServices[0];
+      if (actionId === 'menu_locations' || actionId === 'btn_studio_info') {
+        await sendStudiosInfo(fromPhone);
+        return NextResponse.json({ status: 'studios_info_sent' }, { status: 200 });
       }
 
-      const activeStaff = await BarbershopService.listActiveStaff();
-      let selectedBarber = activeStaff.find(
-        (b) => b.id === flowData.barber_id || b.display_name.toLowerCase().includes((flowData.barber || '').toLowerCase())
-      );
-
-      // 3. Compute appointment time (fallback to next day 14:00 if not in flow)
-      let appointmentDate = new Date();
-      if (flowData.date && flowData.time) {
-        appointmentDate = new Date(`${flowData.date}T${flowData.time}:00+02:00`);
-      } else {
-        appointmentDate.setDate(appointmentDate.getDate() + 1);
-        appointmentDate.setHours(14, 0, 0, 0);
-      }
-
-      if (isNaN(appointmentDate.getTime()) || appointmentDate <= new Date()) {
-        appointmentDate = new Date(Date.now() + 24 * 3600 * 1000);
-        appointmentDate.setHours(14, 0, 0, 0);
-      }
-
-      // 4. Create appointment in database
-      const bookingResult = await BarbershopService.createBooking({
-        customer_id: customerId,
-        service_id: selectedService ? selectedService.id : activeServices[0]?.id,
-        staff_id: selectedBarber ? selectedBarber.id : null,
-        start_time: appointmentDate.toISOString(),
-        location_id: 'loc-cpt-flagship',
-        notes: `Booked via WhatsApp Flow [Flow_ID: ${WHATSAPP_FLOW_ID}] by ${senderName} (${fromPhone})`,
-        payment_choice: 'payfast',
-      });
-
-      if (bookingResult.success && bookingResult.booking) {
-        const dateTimeStr = appointmentDate.toLocaleString('en-ZA', {
-          timeZone: 'Africa/Johannesburg',
-          weekday: 'short',
-          month: 'short',
-          day: 'numeric',
-          hour: '2-digit',
-          minute: '2-digit',
-          hour12: false,
-        });
-
-        await WhatsAppService.sendBookingConfirmation(fromPhone, {
-          id: bookingResult.booking.id,
-          customerName: senderName,
-          serviceName: selectedService?.name || 'Classic Haircut',
-          barberName: selectedBarber?.display_name || 'Assigned Master Barber',
-          dateTimeFormatted: dateTimeStr,
-          amount: Number(bookingResult.booking.total_amount || selectedService?.price || 120),
-        });
-
-        // Audit Trail
-        await AuditService.recordLog({
-          actor_email: `whatsapp:${fromPhone}`,
-          actor_role: 'customer',
-          action: 'whatsapp.flow_booking_created',
-          entity_type: 'booking',
-          entity_id: bookingResult.booking.id,
-          changes: { flowData, booking: bookingResult.booking },
-        });
-      } else {
+      if (actionId === 'menu_curtis' || actionId === 'btn_talk_curtis') {
         await WhatsAppService.sendTextMessage(
           fromPhone,
-          `⚠️ We could not complete your automated booking: ${bookingResult.error || 'Please try another time'}.\n\nTap below to speak with Curtis or choose another slot:`
+          `🔥 *CONNECTED WITH CURTIS*\n\nHi *${senderName}*, Curtis has been notified and will jump straight into this chat shortly!\n\nReply here with any styling requests or questions.`
         );
-        await WhatsAppService.sendMainMenu(fromPhone, senderName);
-      }
-
-      return NextResponse.json({ status: 'flow_processed' }, { status: 200 });
-    }
-
-    // =========================================================================
-    // CASE 2: Interactive Quick Reply Button Click
-    // =========================================================================
-    if (messageType === 'interactive' && message.interactive?.type === 'button_reply') {
-      const buttonId = message.interactive.button_reply.id;
-
-      if (buttonId === 'btn_book_flow' || buttonId === 'btn_book') {
-        await WhatsAppService.sendBookingFlowMessage(fromPhone, WHATSAPP_FLOW_ID);
-        return NextResponse.json({ status: 'flow_sent' }, { status: 200 });
-      }
-
-      if (buttonId === 'btn_signup_flow') {
-        await WhatsAppService.sendSignUpFlowMessage(fromPhone);
-        return NextResponse.json({ status: 'signup_flow_sent' }, { status: 200 });
-      }
-
-      if (buttonId === 'btn_review_flow') {
-        await WhatsAppService.sendFeedbackFlowMessage(fromPhone);
-        return NextResponse.json({ status: 'feedback_flow_sent' }, { status: 200 });
-      }
-
-      if (buttonId === 'btn_review_5') {
-        await AuditService.recordLog({
-          actor_email: `whatsapp:${fromPhone}`,
-          actor_role: 'customer',
-          action: 'whatsapp.quick_5_star_review',
-          entity_type: 'customer_review',
-          entity_id: fromPhone,
-          changes: { rating: 5, senderName },
-        });
-
-        await WhatsAppService.sendInteractiveButtons(
+        await alertCurtis(
           fromPhone,
-          `⭐⭐⭐⭐⭐ *THANK YOU, ${senderName.toUpperCase()}!*\n\n` +
-          `We appreciate you! Please take 20 seconds to drop your 5-star review on our Google Maps profile:\n` +
-          `👉 https://maps.google.com/?q=Dissafyt+Studio+Cape+Town\n\n` +
-          `🎁 *VIP Discount Code:* Use *FYTVIP10* when booking for 10% off your next session!`,
-          [
-            { id: 'btn_book_flow', title: '✂️ Book Haircut' },
-            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-          ],
-          '5-Star Review',
-          'Ace of Fyt Flagship'
+          senderName,
+          `🚨 *CLIENT CONCIERGE REQUEST*\n\n*${senderName}* (+${fromPhone}) tapped *Talk with Curtis* on WhatsApp!\n\n👉 Reply: https://wa.me/${fromPhone}`
         );
-        return NextResponse.json({ status: 'quick_review_handled' }, { status: 200 });
-      }
-
-      if (buttonId === 'btn_support') {
-        const admin = getSupabaseAdminClient();
-        const { data: profile } = await admin
-          .from('profiles')
-          .select('id')
-          .or(`phone.eq.${fromPhone},phone.eq.+${fromPhone}`)
-          .maybeSingle();
-
-        let query = admin
-          .from('bookings')
-          .select('*, service:services(*), staff:staff(*)')
-          .neq('status', 'cancelled')
-          .gte('start_time', new Date().toISOString())
-          .order('start_time', { ascending: true })
-          .limit(1);
-
-        if (profile?.id) {
-          query = query.or(`customer_id.eq.${profile.id},notes.ilike.%${fromPhone}%`);
-        } else {
-          query = query.ilike('notes', `%${fromPhone}%`);
-        }
-
-        const { data: bookings } = await query;
-        const activeBooking = bookings?.[0];
-        await WhatsAppService.sendSupportOverview(fromPhone, senderName, activeBooking);
-        return NextResponse.json({ status: 'support_overview_sent' }, { status: 200 });
-      }
-
-      if (buttonId.startsWith('btn_cancel_')) {
-        const bookingId = buttonId.replace('btn_cancel_', '');
-        const cancelResult = await BarbershopService.cancelBooking(bookingId, GUEST_USER_ID, true);
-
-        if (cancelResult.success) {
-          await WhatsAppService.sendInteractiveButtons(
-            fromPhone,
-            `✅ *APPOINTMENT CANCELLED*\n\n` +
-            `Your booking (\`${bookingId.slice(0, 8)}\`) has been cancelled successfully.\n\n` +
-            `Your chair slot has been released. Whenever you are ready to book a new appointment, tap below:`,
-            [
-              { id: 'btn_book_flow', title: '✂️ Book Haircut' },
-              { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-            ],
-            'Cancelled',
-            'Dissafyt Studio'
-          );
-
-          try {
-            await WhatsAppService.sendTextMessage(
-              CURTIS_PHONE,
-              `⚠️ *CHAIR SLOT CANCELLED VIA WHATSAPP*\n\n` +
-              `• *Client:* ${senderName} (+${fromPhone})\n` +
-              `• *Booking Ref:* \`${bookingId.slice(0, 8)}\`\n` +
-              `• *Slot Released:* Studio calendar updated.`
-            );
-          } catch (curtisErr) {
-            console.warn('Could not alert Curtis of cancellation:', curtisErr);
-          }
-
-          await AuditService.recordLog({
-            actor_email: `whatsapp:${fromPhone}`,
-            actor_role: 'customer',
-            action: 'whatsapp.appointment_cancelled',
-            entity_type: 'booking',
-            entity_id: bookingId,
-            changes: { senderName, fromPhone, cancelled_at: new Date().toISOString() },
-          });
-        } else {
-          await WhatsAppService.sendTextMessage(
-            fromPhone,
-            `⚠️ We could not cancel booking \`${bookingId.slice(0, 8)}\`: ${cancelResult.error || 'Please talk to Curtis'}.`
-          );
-          await WhatsAppService.sendMainMenu(fromPhone, senderName);
-        }
-
-        return NextResponse.json({ status: 'cancel_processed' }, { status: 200 });
-      }
-
-      if (buttonId.startsWith('btn_reschedule_')) {
-        const bookingId = buttonId.replace('btn_reschedule_', '');
-        await WhatsAppService.sendTextMessage(
-          fromPhone,
-          `🔄 *RESCHEDULING APPOINTMENT \`${bookingId.slice(0, 8)}\`*\n\n` +
-          `Tap below to select your new preferred service, barber, day, and time:`
-        );
-        await WhatsAppService.sendBookingFlowMessage(fromPhone, WHATSAPP_FLOW_ID);
-        return NextResponse.json({ status: 'reschedule_flow_sent' }, { status: 200 });
-      }
-
-      if (buttonId === 'btn_talk_curtis') {
-        const reply = [
-          `🔥 *CONNECTED WITH CURTIS*`,
-          ``,
-          `Hi *${senderName}*, Curtis has been notified and will jump directly into this WhatsApp chat with you shortly!`,
-          ``,
-          `Feel free to reply right here with what you need, reference photos of haircuts, or styling requests.`,
-        ].join('\n');
-
-        await WhatsAppService.sendTextMessage(fromPhone, reply);
-
-        // Notify Curtis on his studio WhatsApp with a direct link to the customer
-        if (CURTIS_PHONE && CURTIS_PHONE !== fromPhone) {
-          try {
-            await WhatsAppService.sendTextMessage(
-              CURTIS_PHONE,
-              `🚨 *CLIENT CONCIERGE REQUEST*\n\n*${senderName}* (+${fromPhone}) tapped *Talk with Curtis* on WhatsApp!\n\n👉 Click to chat with client: https://wa.me/${fromPhone}`
-            );
-          } catch (notifyErr) {
-            console.warn('Failed to notify Curtis on WhatsApp:', notifyErr);
-          }
-        }
-
-        // Audit & alert
         await AuditService.recordLog({
           actor_email: `whatsapp:${fromPhone}`,
           actor_role: 'customer',
@@ -579,155 +575,493 @@ export async function POST(request: NextRequest) {
           entity_type: 'whatsapp_conversation',
           entity_id: fromPhone,
           changes: { senderName, fromPhone, requested_at: new Date().toISOString() },
-        });
-
+        }).catch(() => {});
         return NextResponse.json({ status: 'curtis_alerted' }, { status: 200 });
       }
 
-      if (buttonId === 'btn_studio_info') {
-        const info = [
-          `💈 *ACE OF FYT FLAGSHIP STUDIO*`,
-          ``,
-          `📍 *Address:* Ace of Fyt Flagship Studio, Cape Town, Western Cape`,
-          `🗺️ *Google Maps:* https://maps.google.com/?q=Dissafyt+Studio+Cape+Town`,
-          `⏰ *Hours:* Tue – Sat: 09:00 – 19:00 | Sun: 10:00 – 16:00`,
-          `📞 *Studio Line:* +27 81 808 2570`,
-          `☕ *Perks:* Specialty espresso bar, secure parking, garment lab lounge`,
-        ].join('\n');
+      if (actionId === 'btn_on_my_way') {
+        await WhatsAppService.sendTextMessage(
+          fromPhone,
+          `💈 *Awesome!* Your chair is being prepped. See you shortly!`
+        );
+        return NextResponse.json({ status: 'acknowledged' }, { status: 200 });
+      }
+
+      if (actionId === 'btn_review_5') {
+        await AuditService.recordLog({
+          actor_email: `whatsapp:${fromPhone}`,
+          actor_role: 'customer',
+          action: 'whatsapp.quick_5_star_review',
+          entity_type: 'customer_review',
+          entity_id: fromPhone,
+          changes: { rating: 5, senderName },
+        }).catch(() => {});
+        await WhatsAppService.sendInteractiveButtons(
+          fromPhone,
+          `⭐⭐⭐⭐⭐ *THANK YOU, ${senderName.toUpperCase()}!*\n\nWe appreciate you! Use code *FYTVIP10* on your next visit.`,
+          [
+            { id: 'menu_book', title: '✂️ Book Haircut' },
+            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+          ],
+          '5-Star Review'
+        );
+        return NextResponse.json({ status: 'quick_review_handled' }, { status: 200 });
+      }
+
+      if (actionId === 'btn_review_flow') {
+        await WhatsAppService.sendTextMessage(
+          fromPhone,
+          `⭐ Reply with your rating (1–5) and a quick note about your cut — Curtis reads every message personally.`
+        );
+        return NextResponse.json({ status: 'review_prompted' }, { status: 200 });
+      }
+
+      // --- Native Booking Step 1 -> 2 (Location Selected -> Services) ---
+      if (actionId.startsWith('loc:')) {
+        const locationId = actionId.replace('loc:', '');
+        await sendServicePicker(fromPhone, locationId);
+        return NextResponse.json({ status: 'service_picker_sent' }, { status: 200 });
+      }
+
+      // --- Native Booking Step 2 -> 3 (Service Selected -> Date Picker) ---
+      if (actionId.startsWith('svc:')) {
+        const serviceId = actionId.replace('svc:', '');
+        const ctx = session.context || {};
+        const locations = await BarbershopService.listLocations();
+        const branch = locations.find((l) => l.id === ctx.locationId) || locations[0];
+        const services = await BarbershopService.listServices(branch?.id);
+        const service = services.find((s) => s.id === serviceId);
+
+        if (!branch || !service) {
+          await sendBranchPicker(fromPhone, 'Start Booking Again');
+          return NextResponse.json({ status: 'booking_restarted' }, { status: 200 });
+        }
+
+        const dateRows = buildUpcomingOpenDates((branch as any).operating_hours, 7);
+        await WhatsAppSessionService.updateSession(fromPhone, {
+          state: 'booking_select_date',
+          context: {
+            ...ctx,
+            locationId: branch.id,
+            locationName: branch.name,
+            locationAddress: branch.address,
+            googleMapsUrl: branch.google_maps_url || '',
+            adminFeePct: Number((branch as any).admin_fee_pct ?? 5),
+            serviceId: service.id,
+            serviceName: service.name,
+            basePrice: Number(service.price),
+            durationMinutes: Number(service.duration_minutes || 45),
+          },
+        });
+
+        await WhatsAppService.sendInteractiveList(
+          fromPhone,
+          `📅 *Step 3 of 4 — Pick a Day*\n\n• *Studio:* ${branch.name}\n• *Service:* ${service.name} (R ${Number(service.price).toFixed(2)})`,
+          'Pick Day',
+          [{ title: 'Upcoming Open Days', rows: dateRows }],
+          'Choose Date'
+        );
+        return NextResponse.json({ status: 'date_picker_sent' }, { status: 200 });
+      }
+
+      // --- Native Booking Step 3 -> 4 (Date Selected -> Available Time Slots) ---
+      if (actionId.startsWith('date:')) {
+        const dateStr = actionId.replace('date:', '');
+        const ctx = session.context || {};
+
+        if (!ctx.serviceId || !ctx.locationId) {
+          await sendBranchPicker(fromPhone, 'Start Booking');
+          return NextResponse.json({ status: 'booking_restarted' }, { status: 200 });
+        }
+
+        const slotResult = await BarbershopService.getAvailableSlots({
+          date: dateStr,
+          serviceId: ctx.serviceId,
+          locationId: ctx.locationId,
+        });
+
+        if (!slotResult.slots || slotResult.slots.length === 0) {
+          await WhatsAppService.sendInteractiveButtons(
+            fromPhone,
+            `😕 No open slots left on *${dateStr}* at *${ctx.locationName}*.\n\nTry another day or chat with Curtis to fit you in.`,
+            [
+              { id: `svc:${ctx.serviceId}`, title: '📅 Pick Another Day' },
+              { id: 'btn_talk_curtis', title: '💬 Ask Curtis' },
+            ],
+            'Fully Booked'
+          );
+          return NextResponse.json({ status: 'no_slots' }, { status: 200 });
+        }
+
+        await WhatsAppSessionService.updateSession(fromPhone, {
+          state: 'booking_select_slot',
+          context: { ...ctx, date: dateStr },
+        });
+
+        await WhatsAppService.sendInteractiveList(
+          fromPhone,
+          `⏰ *Step 4 of 4 — Pick Your Time (${dateStr})*\n\n• *Studio:* ${ctx.locationName}\n• *Service:* ${ctx.serviceName}`,
+          'Pick Time',
+          [
+            {
+              title: 'Available Slots (SAST)',
+              rows: slotResult.slots.slice(0, 10).map((sl) => ({
+                id: `slot:${sl.time}`,
+                title: `${sl.time} SAST`,
+                description: sl.availableStaff?.[0]?.display_name
+                  ? `With ${sl.availableStaff[0].display_name}`
+                  : 'Available barber',
+              })),
+            },
+          ],
+          'Choose Time Slot'
+        );
+        return NextResponse.json({ status: 'slot_picker_sent' }, { status: 200 });
+      }
+
+      // --- Native Booking Step 4 -> Confirmation Summary ---
+      if (actionId.startsWith('slot:')) {
+        const timeStr = actionId.replace('slot:', '');
+        const ctx = session.context || {};
+
+        if (!ctx.serviceId || !ctx.locationId || !ctx.date) {
+          await sendBranchPicker(fromPhone, 'Start Booking');
+          return NextResponse.json({ status: 'booking_restarted' }, { status: 200 });
+        }
+
+        const slotResult = await BarbershopService.getAvailableSlots({
+          date: ctx.date,
+          serviceId: ctx.serviceId,
+          locationId: ctx.locationId,
+        });
+        const chosen = slotResult.slots?.find((s) => s.time === timeStr);
+        const barber = chosen?.availableStaff?.[0];
+
+        const basePrice = Number(ctx.basePrice || 0);
+        const feePct = Number(ctx.adminFeePct ?? 5);
+        const feeAmount = Math.round(basePrice * (feePct / 100) * 100) / 100;
+        const totalAmount = Math.round((basePrice + feeAmount) * 100) / 100;
+
+        await WhatsAppSessionService.updateSession(fromPhone, {
+          state: 'booking_confirm',
+          context: {
+            ...ctx,
+            time: timeStr,
+            startTimeIso: chosen?.startTime || `${ctx.date}T${timeStr}:00+02:00`,
+            staffId: barber?.id || null,
+            staffName: barber?.display_name || 'Assigned Barber',
+            feeAmount,
+            totalAmount,
+          },
+        });
 
         await WhatsAppService.sendInteractiveButtons(
           fromPhone,
-          info,
           [
-            { id: 'btn_book_flow', title: '✂️ Book Haircut' },
-            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+            `✅ *CONFIRM YOUR BOOKING*`,
+            ``,
+            `• *Studio:* ${ctx.locationName}`,
+            `• *Service:* ${ctx.serviceName}`,
+            `• *Barber:* ${barber?.display_name || 'Assigned Barber'}`,
+            `• *Date & Time:* ${ctx.date} at ${timeStr} SAST`,
+            ``,
+            `• *Service Price:* R ${basePrice.toFixed(2)}`,
+            `• *Platform Admin Fee (${feePct}%):* R ${feeAmount.toFixed(2)}`,
+            `• *Total Due:* *R ${totalAmount.toFixed(2)}*`,
+            ``,
+            `Tap *Confirm* below to lock in your chair & receive your PayFast link:`,
+          ].join('\n'),
+          [
+            { id: 'btn_confirm_booking', title: `✅ Confirm R${totalAmount.toFixed(0)}` },
+            { id: 'menu_book', title: '🔄 Start Over' },
+            { id: 'btn_talk_curtis', title: '💬 Ask Curtis' },
           ],
-          'Studio Location'
+          'Review Booking'
         );
-
-        return NextResponse.json({ status: 'studio_info_sent' }, { status: 200 });
+        return NextResponse.json({ status: 'booking_review_sent' }, { status: 200 });
       }
 
-      if (buttonId === 'btn_on_my_way') {
-        await WhatsAppService.sendTextMessage(
-          fromPhone,
-          `💈 *Great!* Your chair is prepped and the master barber is ready for you at Dissafyt Studio Cape Town. See you shortly!`
-        );
-        return NextResponse.json({ status: 'acknowledged' }, { status: 200 });
+      // --- Finalize Booking Creation ---
+      if (actionId === 'btn_confirm_booking') {
+        const ctx = session.context || {};
+        if (!ctx.serviceId || !ctx.locationId || !ctx.startTimeIso) {
+          await sendBranchPicker(fromPhone, 'Start Booking');
+          return NextResponse.json({ status: 'booking_restarted' }, { status: 200 });
+        }
+
+        const bookingResult = await BarbershopService.createBooking({
+          customer_id: effectiveProfileId || GUEST_USER_ID,
+          service_id: ctx.serviceId,
+          staff_id: ctx.staffId || null,
+          start_time: ctx.startTimeIso,
+          location_id: ctx.locationId,
+          notes: `Booked via WhatsApp Chat by ${senderName} (${fromPhone})`,
+          payment_choice: 'payfast',
+        });
+
+        await WhatsAppSessionService.resetSession(fromPhone, effectiveProfileId);
+
+        if (bookingResult.success && bookingResult.booking) {
+          const booking = bookingResult.booking as any;
+          const amount = Number(booking.total_amount || ctx.totalAmount || ctx.basePrice || 120);
+          await WhatsAppService.sendBookingConfirmation(fromPhone, {
+            id: booking.id,
+            customerName: profile?.full_name || senderName,
+            serviceName: ctx.serviceName || 'Haircut',
+            barberName: ctx.staffName || 'Assigned Barber',
+            dateTimeFormatted: formatBookingDateTime(booking.start_time || ctx.startTimeIso),
+            amount,
+            locationName: ctx.locationName,
+            locationAddress: ctx.locationAddress,
+            googleMapsUrl: ctx.googleMapsUrl,
+          });
+
+          await alertCurtis(
+            fromPhone,
+            senderName,
+            `✂️ *NEW WHATSAPP BOOKING*\n\n• *Client:* ${senderName} (+${fromPhone})\n• *Studio:* ${ctx.locationName}\n• *Service:* ${ctx.serviceName}\n• *When:* ${ctx.date} ${ctx.time} SAST\n• *Total:* R ${amount.toFixed(2)}`
+          );
+
+          await AuditService.recordLog({
+            actor_email: `whatsapp:${fromPhone}`,
+            actor_role: 'customer',
+            action: 'whatsapp.booking_created',
+            entity_type: 'booking',
+            entity_id: booking.id,
+            changes: { ctx, booking },
+          }).catch(() => {});
+        } else {
+          await WhatsAppService.sendTextMessage(
+            fromPhone,
+            `⚠️ Couldn't lock in that slot: ${bookingResult.error || 'Please pick another time.'}`
+          );
+          await sendBranchPicker(fromPhone, 'Pick Another Slot');
+        }
+        return NextResponse.json({ status: 'booking_confirmed' }, { status: 200 });
+      }
+
+      // --- Ownership-Verified Cancel ---
+      if (actionId.startsWith('btn_cancel_')) {
+        const bookingId = actionId.replace('btn_cancel_', '');
+        const admin = getSupabaseAdminClient();
+        const { data: booking } = await admin
+          .from('bookings')
+          .select('id, customer_id, notes')
+          .eq('id', bookingId)
+          .maybeSingle();
+
+        const isOwner =
+          booking &&
+          ((effectiveProfileId && booking.customer_id === effectiveProfileId) ||
+            (booking.notes || '').includes(fromPhone));
+
+        if (!isOwner) {
+          await WhatsAppService.sendTextMessage(
+            fromPhone,
+            `⚠️ We couldn't verify ownership of booking \`${bookingId.slice(0, 8)}\` from this WhatsApp number. Please tap *Talk with Curtis* for help.`
+          );
+          return NextResponse.json({ status: 'cancel_unauthorized' }, { status: 200 });
+        }
+
+        const cancelResult = await BarbershopService.cancelBooking(bookingId, booking.customer_id, true);
+        if (cancelResult.success) {
+          await WhatsAppService.sendInteractiveButtons(
+            fromPhone,
+            `✅ *APPOINTMENT CANCELLED*\n\nBooking \`${bookingId.slice(0, 8)}\` has been cancelled and the chair slot released.`,
+            [
+              { id: 'menu_book', title: '✂️ Book New Cut' },
+              { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+            ],
+            'Cancelled'
+          );
+          await alertCurtis(
+            fromPhone,
+            senderName,
+            `⚠️ *CHAIR SLOT CANCELLED VIA WHATSAPP*\n\n• *Client:* ${senderName} (+${fromPhone})\n• *Ref:* \`${bookingId.slice(0, 8)}\``
+          );
+          await AuditService.recordLog({
+            actor_email: `whatsapp:${fromPhone}`,
+            actor_role: 'customer',
+            action: 'whatsapp.appointment_cancelled',
+            entity_type: 'booking',
+            entity_id: bookingId,
+            changes: { senderName, fromPhone },
+          }).catch(() => {});
+        } else {
+          await WhatsAppService.sendTextMessage(
+            fromPhone,
+            `⚠️ Could not cancel booking \`${bookingId.slice(0, 8)}\`: ${cancelResult.error || 'Please talk to Curtis'}.`
+          );
+        }
+        return NextResponse.json({ status: 'cancel_processed' }, { status: 200 });
+      }
+
+      if (actionId.startsWith('btn_reschedule_')) {
+        await sendBranchPicker(fromPhone, 'Pick New Slot');
+        return NextResponse.json({ status: 'reschedule_started' }, { status: 200 });
       }
     }
 
     // =========================================================================
-    // CASE 3: Inbound Text Messages ("Hi", "Book", "Pay", etc.)
+    // CASE 2: Legacy WhatsApp Flow Submission (interactive.nfm_reply)
+    // =========================================================================
+    if (messageType === 'interactive' && message.interactive?.type === 'nfm_reply') {
+      await AuditService.recordLog({
+        actor_email: `whatsapp:${fromPhone}`,
+        actor_role: 'customer',
+        action: 'whatsapp.legacy_nfm_reply',
+        entity_type: 'whatsapp_conversation',
+        entity_id: fromPhone,
+        changes: { raw: message.interactive.nfm_reply?.response_json || '{}' },
+      }).catch(() => {});
+      await WhatsAppService.sendMainMenu(fromPhone, senderName);
+      return NextResponse.json({ status: 'legacy_nfm_handled' }, { status: 200 });
+    }
+
+    // =========================================================================
+    // CASE 3: Stateful & Keyword Text Message Routing
     // =========================================================================
     if (messageType === 'text') {
-      const textBody = (message.text?.body || '').trim().toLowerCase();
+      const rawText = (message.text?.body || '').trim();
+      const lower = rawText.toLowerCase();
 
-      // If user asks for post-haircut review / feedback
-      if (textBody.includes('review') || textBody.includes('feedback') || textBody.includes('rate') || textBody.includes('star')) {
+      // Universal reset / menu command
+      if (/^(menu|reset|cancel|stop|exit|hi|hello|hey|yo|sup|howzit|good morning|good afternoon|good evening)[!.\s]*$/i.test(rawText)) {
+        await WhatsAppSessionService.resetSession(fromPhone, effectiveProfileId);
+        await WhatsAppService.sendMainMenu(fromPhone, profile?.full_name || senderName);
+        return NextResponse.json({ status: 'menu_sent' }, { status: 200 });
+      }
+
+      // --- Stateful Account Linking Step 1: Receive Email Address -> Send Email OTP ---
+      if (session.state === 'auth_awaiting_email') {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!emailRegex.test(rawText)) {
+          await WhatsAppService.sendTextMessage(
+            fromPhone,
+            `Please reply with a valid email address (for example: \`name@gmail.com\`), or reply *menu* to cancel.`
+          );
+          return NextResponse.json({ status: 'invalid_email_retry' }, { status: 200 });
+        }
+
+        const email = rawText.toLowerCase();
+        const sendRes = await VerificationService.sendEmailOtp(email, effectiveProfileId);
+        if (!sendRes.success) {
+          await WhatsAppService.sendTextMessage(
+            fromPhone,
+            `⚠️ ${sendRes.error || 'Could not send verification email right now.'} Please try again in a minute or reply *menu*.`
+          );
+          return NextResponse.json({ status: 'email_otp_failed' }, { status: 200 });
+        }
+
+        await WhatsAppSessionService.updateSession(fromPhone, {
+          state: 'auth_awaiting_email_code',
+          context: { ...session.context, pendingEmail: email, pendingName: senderName },
+        });
+
+        await WhatsAppService.sendTextMessage(
+          fromPhone,
+          `📧 We emailed a *6-digit code* to *${email}*.\n\nReply right here with that 6-digit code to verify your email and link it to WhatsApp (+${fromPhone}).\n\n_Expires in 10 minutes._`
+        );
+        return NextResponse.json({ status: 'email_otp_sent' }, { status: 200 });
+      }
+
+      // --- Stateful Account Linking Step 2: Verify 6-Digit Email OTP ---
+      if (session.state === 'auth_awaiting_email_code') {
+        const pendingEmail = session.context?.pendingEmail;
+        if (!pendingEmail) {
+          await WhatsAppSessionService.resetSession(fromPhone, effectiveProfileId);
+          await WhatsAppService.sendMainMenu(fromPhone, senderName);
+          return NextResponse.json({ status: 'auth_session_missing' }, { status: 200 });
+        }
+
+        const otpCheck = await VerificationService.verifyOtp('email', pendingEmail, rawText);
+        if (!otpCheck.valid) {
+          await WhatsAppService.sendTextMessage(
+            fromPhone,
+            `❌ ${otpCheck.error || 'Invalid code.'}\n\nPlease reply with the 6-digit code sent to *${pendingEmail}*, or reply *menu* to cancel.`
+          );
+          return NextResponse.json({ status: 'email_otp_invalid' }, { status: 200 });
+        }
+
+        const linked = await VerificationService.linkVerifiedWhatsAppToEmail(
+          fromPhone,
+          pendingEmail,
+          session.context?.pendingName || senderName
+        );
+
+        await WhatsAppSessionService.resetSession(fromPhone, linked.profile?.id || effectiveProfileId);
+
+        if (!linked.success) {
+          await WhatsAppService.sendTextMessage(
+            fromPhone,
+            `⚠️ Email verified, but account linking hit an error: ${linked.error}. Please message Curtis.`
+          );
+          return NextResponse.json({ status: 'account_link_failed' }, { status: 200 });
+        }
+
+        await WhatsAppService.sendInteractiveButtons(
+          fromPhone,
+          [
+            `🎉 *ACCOUNT VERIFIED & LINKED!*`,
+            ``,
+            `• *Email:* ${pendingEmail} ✅ Verified`,
+            `• *WhatsApp:* +${fromPhone} ✅ Verified`,
+            ``,
+            linked.isNewUser
+              ? `Your new Dissafyt account is ready! Use *Forgot Password* on ${getCanonicalSiteUrl()}/auth/forgot-password anytime to set a web login password.`
+              : `Welcome back! Your existing Dissafyt account is now linked for verified WhatsApp receipts & reminders.`,
+          ].join('\n'),
+          [
+            { id: 'menu_book', title: '✂️ Book Haircut' },
+            { id: 'menu_bookings', title: '📅 My Bookings' },
+            { id: 'menu_pay', title: '💳 PayFast Link' },
+          ],
+          'Verified Member'
+        );
+        return NextResponse.json({ status: 'account_linked_verified' }, { status: 200 });
+      }
+
+      // Keyword shortcuts
+      if (lower.includes('book') || lower.includes('haircut') || lower.includes('fade') || lower.includes('cut')) {
+        await sendBranchPicker(fromPhone);
+        return NextResponse.json({ status: 'branch_picker_sent' }, { status: 200 });
+      }
+
+      if (lower.includes('account') || lower.includes('sign up') || lower.includes('signup') || lower.includes('register') || lower.includes('login') || lower.includes('verify')) {
+        await handleAccountMenu(fromPhone, senderName, profile);
+        return NextResponse.json({ status: 'account_menu_sent' }, { status: 200 });
+      }
+
+      if (lower.includes('support') || lower.includes('help') || lower.includes('reschedule') || lower.includes('my booking') || lower.includes('status')) {
+        await handleBookingsLookup(fromPhone, senderName, effectiveProfileId);
+        return NextResponse.json({ status: 'bookings_sent' }, { status: 200 });
+      }
+
+      if (lower.includes('pay') || lower.includes('payfast') || lower.includes('link')) {
+        await handlePayMenu(fromPhone, senderName, effectiveProfileId);
+        return NextResponse.json({ status: 'pay_menu_sent' }, { status: 200 });
+      }
+
+      if (lower.includes('location') || lower.includes('address') || lower.includes('where') || lower.includes('hours') || lower.includes('open')) {
+        await sendStudiosInfo(fromPhone);
+        return NextResponse.json({ status: 'studios_info_sent' }, { status: 200 });
+      }
+
+      if (lower.includes('review') || lower.includes('feedback') || lower.includes('rate')) {
         await WhatsAppService.sendPostHaircutReviewPrompt(fromPhone, senderName);
         return NextResponse.json({ status: 'review_prompt_sent' }, { status: 200 });
       }
 
-      // If user asks for appointment help, cancel, reschedule, or status
-      if (
-        textBody.includes('support') ||
-        textBody.includes('help') ||
-        textBody.includes('cancel') ||
-        textBody.includes('reschedule') ||
-        textBody.includes('my booking') ||
-        textBody.includes('status')
-      ) {
-        const admin = getSupabaseAdminClient();
-        const { data: profile } = await admin
-          .from('profiles')
-          .select('id')
-          .or(`phone.eq.${fromPhone},phone.eq.+${fromPhone}`)
-          .maybeSingle();
-
-        let query = admin
-          .from('bookings')
-          .select('*, service:services(*), staff:staff(*)')
-          .neq('status', 'cancelled')
-          .gte('start_time', new Date().toISOString())
-          .order('start_time', { ascending: true })
-          .limit(1);
-
-        if (profile?.id) {
-          query = query.or(`customer_id.eq.${profile.id},notes.ilike.%${fromPhone}%`);
-        } else {
-          query = query.ilike('notes', `%${fromPhone}%`);
-        }
-
-        const { data: bookings } = await query;
-        const activeBooking = bookings?.[0];
-        await WhatsAppService.sendSupportOverview(fromPhone, senderName, activeBooking);
-        return NextResponse.json({ status: 'support_overview_sent' }, { status: 200 });
-      }
-
-      // If user asks for account, signup, login
-      if (
-        textBody.includes('signup') ||
-        textBody.includes('sign up') ||
-        textBody.includes('register') ||
-        textBody.includes('join') ||
-        textBody.includes('login') ||
-        textBody.includes('account')
-      ) {
-        await WhatsAppService.sendSignUpFlowMessage(fromPhone);
-        return NextResponse.json({ status: 'signup_flow_sent' }, { status: 200 });
-      }
-
-      // If user asks to book
-      if (textBody.includes('book') || textBody.includes('haircut') || textBody.includes('cut') || textBody.includes('fade')) {
-        await WhatsAppService.sendBookingFlowMessage(fromPhone, WHATSAPP_FLOW_ID);
-        return NextResponse.json({ status: 'flow_triggered' }, { status: 200 });
-      }
-
-      // If user asks for payment or pay-me link
-      if (textBody.includes('pay') || textBody.includes('link') || textBody.includes('card')) {
-        const payMeLink = WhatsAppService.generatePayMeLink({
-          amount: 120,
-          itemName: 'Ace of Fyt Haircut',
-          customerPhone: fromPhone,
-          customerName: senderName,
-        });
-
-        const payMessage = [
-          `💳 *DISSAFYT SECURE PAY-ME LINK*`,
-          ``,
-          `Here is your direct PayFast payment link:`,
-          `${payMeLink}`,
-          ``,
-          `Supports Visa, Mastercard, Instant EFT, SnapScan, and Masterpass.`,
-        ].join('\n');
-
-        await WhatsAppService.sendInteractiveButtons(
+      // Forward substantive unmatched inquiry straight to Curtis
+      if (rawText.length > 0) {
+        await alertCurtis(
           fromPhone,
-          payMessage,
-          [
-            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-            { id: 'btn_book_flow', title: '✂️ Book Haircut' },
-          ],
-          'Pay-Me Link'
-        );
-
-        return NextResponse.json({ status: 'pay_link_sent' }, { status: 200 });
-      }
-
-      const rawText = (message.text?.body || '').trim();
-      const isSimpleGreeting = /^(hi|hello|hey|menu|start|yo|sup|howzit|good morning|good afternoon|good evening)[!.\s]*$/i.test(rawText);
-
-      // Forward substantive unmatched client inquiries directly to Curtis so nothing is lost
-      if (!isSimpleGreeting && rawText.length > 0 && CURTIS_PHONE && CURTIS_PHONE !== fromPhone) {
-        await WhatsAppService.sendTextMessage(
-          CURTIS_PHONE,
+          senderName,
           `📩 *INBOUND WHATSAPP MESSAGE*\n\n*From:* ${senderName} (+${fromPhone})\n*Message:* "${rawText}"\n\nReply directly: https://wa.me/${fromPhone}`
-        ).catch((err) => console.warn('[WhatsApp Webhook] Failed to forward inbound text to admin:', err));
+        );
       }
 
-      // Default: Send Interactive Main Menu
-      await WhatsAppService.sendMainMenu(fromPhone, senderName);
+      await WhatsAppService.sendMainMenu(fromPhone, profile?.full_name || senderName);
       return NextResponse.json({ status: 'menu_sent' }, { status: 200 });
     }
 
@@ -737,29 +1071,27 @@ export async function POST(request: NextRequest) {
     if (messageType === 'button') {
       const btnText = (message.button?.text || message.button?.payload || '').toLowerCase();
       if (btnText.includes('book')) {
-        await WhatsAppService.sendBookingFlowMessage(fromPhone, WHATSAPP_FLOW_ID);
-        return NextResponse.json({ status: 'template_book_flow_sent' }, { status: 200 });
+        await sendBranchPicker(fromPhone);
+        return NextResponse.json({ status: 'template_book_sent' }, { status: 200 });
       }
       if (btnText.includes('talk') || btnText.includes('curtis') || btnText.includes('help') || btnText.includes('support')) {
-        if (CURTIS_PHONE && CURTIS_PHONE !== fromPhone) {
-          await WhatsAppService.sendTextMessage(
-            CURTIS_PHONE,
-            `📲 *TEMPLATE SUPPORT REQUEST*\n\nClient: *${senderName}* (+${fromPhone})\nClicked: "${message.button?.text || message.button?.payload}"\nReply: https://wa.me/${fromPhone}`
-          ).catch(() => {});
-        }
+        await alertCurtis(
+          fromPhone,
+          senderName,
+          `📲 *TEMPLATE SUPPORT REQUEST*\n\nClient: *${senderName}* (+${fromPhone})\nClicked: "${message.button?.text || message.button?.payload}"\nReply: https://wa.me/${fromPhone}`
+        );
       }
-      await WhatsAppService.sendMainMenu(fromPhone, senderName);
+      await WhatsAppService.sendMainMenu(fromPhone, profile?.full_name || senderName);
       return NextResponse.json({ status: 'template_button_processed' }, { status: 200 });
     }
 
-    // Fallback for media/voice/image/document messages: forward alert & reply with menu
-    if (CURTIS_PHONE && CURTIS_PHONE !== fromPhone) {
-      await WhatsAppService.sendTextMessage(
-        CURTIS_PHONE,
-        `📎 *INBOUND WHATSAPP (${messageType.toUpperCase()})*\n\n*From:* ${senderName} (+${fromPhone})\n\nOpen thread to inspect & reply: https://wa.me/${fromPhone}`
-      ).catch(() => {});
-    }
-    await WhatsAppService.sendMainMenu(fromPhone, senderName);
+    // Fallback for media/voice/image/document messages
+    await alertCurtis(
+      fromPhone,
+      senderName,
+      `📎 *INBOUND WHATSAPP (${messageType.toUpperCase()})*\n\n*From:* ${senderName} (+${fromPhone})\n\nOpen thread to inspect & reply: https://wa.me/${fromPhone}`
+    );
+    await WhatsAppService.sendMainMenu(fromPhone, profile?.full_name || senderName);
     return NextResponse.json({ status: 'processed' }, { status: 200 });
   } catch (err: any) {
     console.error('WhatsApp Webhook handler error:', err);
