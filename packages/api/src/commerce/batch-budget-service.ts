@@ -1,5 +1,6 @@
 import { getSupabaseAdminClient, Batch, Order } from '@dissafyt/database';
 import { EmailService } from '../notifications/email-service';
+import { WhatsAppService } from '../whatsapp/whatsapp-service';
 import { getCanonicalSiteUrl } from '../config/domains.config';
 
 export interface BatchReservationResult {
@@ -431,6 +432,7 @@ export class BatchBudgetService {
         if (order.status === 'paid' || order.reservation_tier === 'waitlist') continue;
 
         const customerEmail = order.customer_email || (order.shipping_address as any)?.recipient_email;
+        const customerPhone = order.customer_phone || (order.shipping_address as any)?.recipient_phone;
         const customerName = order.customer_name || 'Collector';
 
         if (customerEmail) {
@@ -448,6 +450,16 @@ export class BatchBudgetService {
           } catch (e) {
             console.warn(`[BatchBudgetService] Failed email for ${customerEmail}:`, e);
           }
+        }
+
+        if (customerPhone) {
+          await WhatsAppService.sendBatchUnlockedPaymentNotice(customerPhone, {
+            orderNumber: order.order_number,
+            customerName,
+            productName: analytics.batch.batch_name,
+            totalAmount: Number(order.total),
+            paymentUrl: order.paymentUrl,
+          }).catch((e) => console.warn(`[BatchBudgetService] Failed WhatsApp for ${customerPhone}:`, e));
         }
 
         // Mark as batch_payment_requested with notification timestamp

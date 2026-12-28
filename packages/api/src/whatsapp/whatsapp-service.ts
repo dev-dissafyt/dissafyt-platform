@@ -1,23 +1,52 @@
 import { getSupabaseAdminClient } from '@dissafyt/database';
-import { PayfastService } from '../commerce/payfast-service';
 import { AuditService } from '../audit/audit-service';
+import { getCanonicalSiteUrl } from '../config/domains.config';
 
 export const WHATSAPP_FLOW_ID = process.env.WHATSAPP_FLOW_ID || '4355963527988248';
 export const WHATSAPP_SIGNUP_FLOW_ID = process.env.WHATSAPP_SIGNUP_FLOW_ID || WHATSAPP_FLOW_ID;
 export const WHATSAPP_FEEDBACK_FLOW_ID = process.env.WHATSAPP_FEEDBACK_FLOW_ID || WHATSAPP_FLOW_ID;
 export const WHATSAPP_SUPPORT_FLOW_ID = process.env.WHATSAPP_SUPPORT_FLOW_ID || WHATSAPP_FLOW_ID;
-export const WHATSAPP_API_VERSION = 'v20.0';
+export const WHATSAPP_API_VERSION = process.env.WHATSAPP_API_VERSION || 'v23.0';
 export const DEFAULT_VERIFY_TOKEN = 'dissafyt_whatsapp_verify_2026';
 
 export interface WhatsAppSendResult {
   success: boolean;
   messageId?: string;
   error?: string;
+  errorCode?: number;
+}
+
+/**
+ * Typed parameter & component definitions aligned with Meta OpenAPI business-messaging-api_v23.0.yaml
+ */
+export type WhatsAppTemplateParameter =
+  | { type: 'text'; text: string }
+  | { type: 'currency'; currency: { fallback_value: string; code: string; amount_1000: number } }
+  | { type: 'date_time'; date_time: { fallback_value: string } };
+
+export interface WhatsAppTemplateComponent {
+  type: 'header' | 'body' | 'button';
+  sub_type?: 'quick_reply' | 'url' | 'copy_code';
+  index?: string;
+  parameters: WhatsAppTemplateParameter[];
+}
+
+export interface WhatsAppStatusEvent {
+  id: string;
+  status: 'sent' | 'delivered' | 'read' | 'failed';
+  timestamp: string;
+  recipient_id: string;
+  conversation?: { id: string; origin?: { type: string }; expiration_timestamp?: string };
+  errors?: Array<{ code: number; title: string; message?: string; error_data?: { details?: string } }>;
 }
 
 export class WhatsAppService {
   private static get phoneNumberId(): string {
     return process.env.WHATSAPP_PHONE_NUMBER_ID || '';
+  }
+
+  private static get wabaId(): string {
+    return process.env.WHATSAPP_WABA_ID || process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || '';
   }
 
   private static get accessToken(): string {
@@ -42,7 +71,7 @@ export class WhatsAppService {
   }
 
   /**
-   * Internal wrapper to POST to Meta WhatsApp Graph API.
+   * Internal wrapper to POST to Meta WhatsApp Graph API (v23.0).
    */
   private static async sendGraphPayload(payload: any): Promise<WhatsAppSendResult> {
     const token = this.accessToken;
@@ -65,9 +94,11 @@ export class WhatsAppService {
 
       const data = await res.json();
       if (!res.ok || data.error) {
+        const errorCode = typeof data.error?.code === 'number' ? data.error.code : undefined;
         console.error('Meta WhatsApp API error response:', data);
         return {
           success: false,
+          errorCode,
           error: data.error?.message || `WhatsApp API error (${res.status})`,
         };
       }
@@ -77,6 +108,151 @@ export class WhatsAppService {
     } catch (err: any) {
       console.error('Meta WhatsApp API fetch error:', err);
       return { success: false, error: err.message || 'Network error calling WhatsApp API' };
+    }
+  }
+
+  /**
+   * Marks an inbound message as read in WhatsApp Cloud API (v23.0).
+   */
+  static async markMessageAsRead(messageId: string): Promise<WhatsAppSendResult> {
+    if (!messageId) return { success: false, error: 'Message ID required' };
+    return this.sendGraphPayload({
+      messaging_product: 'whatsapp',
+      status: 'read',
+      message_id: messageId,
+    });
+  }
+
+  /**
+   * Sends a pre-approved Meta Message Template (works outside the 24-hour customer session window).
+   */
+  static async sendTemplateMessage(
+    to: string,
+    templateName: string,
+    languageCode = 'en',
+    components: WhatsAppTemplateComponent[] = []
+  ): Promise<WhatsAppSendResult> {
+    const formattedTo = this.formatPhoneNumber(to);
+    return this.sendGraphPayload({
+      messaging_product: 'whatsapp',
+      recipient_type: 'individual',
+      to: formattedTo,
+      type: 'template',
+      template: {
+        name: templateName,
+        language: { code: languageCode },
+        ...(components.length > 0 ? { components } : {}),
+      },
+    });
+  }
+
+  /**
+   * Sends an approved template when configured (bypassing 24h session limit),
+   * or falls back cleanly to a rich interactive/text session message.
+   */
+  private static async sendWithTemplateFallback(
+    to: string,
+    templateName: string | undefined,
+    bodyParams: string[],
+    fallbackFn: () => Promise<WhatsAppSendResult>,
+    urlButtonSuffix?: string
+  ): Promise<WhatsAppSendResult> {
+    const cleanTemplate = templateName?.trim();
+    if (cleanTemplate) {
+      const components: WhatsAppTemplateComponent[] = [];
+      if (bodyParams.length > 0) {
+        components.push({
+          type: 'body',
+          parameters: bodyParams.map((val) => ({ type: 'text', text: String(val).slice(0, 1024) })),
+        });
+      }
+      if (urlButtonSuffix) {
+        components.push({
+          type: 'button',
+          sub_type: 'url',
+          index: '0',
+          parameters: [{ type: 'text', text: urlButtonSuffix }],
+        });
+      }
+
+      const tplRes = await this.sendTemplateMessage(to, cleanTemplate, 'en', components);
+      if (tplRes.success) return tplRes;
+      console.warn(
+        `[WhatsAppService] Template "${cleanTemplate}" failed (${tplRes.error}). Falling back to session message.`
+      );
+    }
+
+    const sessionRes = await fallbackFn();
+    if (!sessionRes.success && sessionRes.errorCode === 131047) {
+      console.warn(
+        `[WhatsAppService] Meta #131047 (24h window closed for ${to}). Approve & set a WhatsApp Utility template env var to deliver proactively outside 24h.`
+      );
+    }
+    return sessionRes;
+  }
+
+  /**
+   * Configures Ice Breakers and Slash Commands on the WhatsApp Business number (v23.0 conversational_automation).
+   */
+  static async configureConversationalAutomation(
+    prompts: string[],
+    commands: { command_name: string; command_description: string }[],
+    enableWelcomeMessage = true
+  ): Promise<{ success: boolean; error?: string }> {
+    const token = this.accessToken;
+    if (!token || !this.phoneNumberId) {
+      return { success: false, error: 'WhatsApp credentials not configured on server' };
+    }
+
+    try {
+      const res = await fetch(
+        `https://graph.facebook.com/${WHATSAPP_API_VERSION}/${this.phoneNumberId}/conversational_automation`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            enable_welcome_message: enableWelcomeMessage,
+            prompts: prompts.slice(0, 4).map((p) => p.slice(0, 80)),
+            commands: commands.slice(0, 30).map((c) => ({
+              command_name: c.command_name.slice(0, 32),
+              command_description: c.command_description.slice(0, 256),
+            })),
+          }),
+        }
+      );
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        return { success: false, error: data.error?.message || `HTTP ${res.status}` };
+      }
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Network error configuring automation' };
+    }
+  }
+
+  /**
+   * Lists approved and pending Message Templates from the WABA (v23.0).
+   */
+  static async listMessageTemplates(): Promise<{ success: boolean; templates?: any[]; error?: string }> {
+    const token = this.accessToken;
+    if (!token || !this.wabaId) {
+      return { success: false, error: 'WHATSAPP_WABA_ID or WHATSAPP_ACCESS_TOKEN missing' };
+    }
+    try {
+      const res = await fetch(
+        `https://graph.facebook.com/${WHATSAPP_API_VERSION}/${this.wabaId}/message_templates?limit=50`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        return { success: false, error: data.error?.message || `HTTP ${res.status}` };
+      }
+      return { success: true, templates: data.data || [] };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Network error listing templates' };
     }
   }
 
@@ -498,8 +674,7 @@ export class WhatsAppService {
     customerPhone?: string;
     customerName?: string;
   }): string {
-    const isProd = process.env.NODE_ENV === 'production';
-    const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || (isProd ? 'https://dissafyt.com' : 'http://localhost:3000');
+    const siteUrl = getCanonicalSiteUrl();
 
     const searchParams = new URLSearchParams();
     if (params.bookingId) searchParams.set('booking_id', params.bookingId);
@@ -525,7 +700,13 @@ export class WhatsAppService {
       `For security, never share this code with anyone.`,
     ].join('\n');
 
-    return this.sendTextMessage(to, body);
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_AUTH_OTP,
+      [code],
+      () => this.sendTextMessage(to, body),
+      code
+    );
   }
 
   /**
@@ -541,6 +722,7 @@ export class WhatsAppService {
       dateTimeFormatted: string;
       amount: number;
       isSubscriptionCovered?: boolean;
+      isPaid?: boolean;
       locationName?: string;
       locationAddress?: string;
       directionsUrl?: string;
@@ -557,6 +739,8 @@ export class WhatsAppService {
 
     const paymentLine = booking.isSubscriptionCovered || booking.amount === 0
       ? `💎 *Payment:* Included in VIP Membership (R 0.00)`
+      : booking.isPaid
+      ? `✅ *Paid Online:* R ${booking.amount.toFixed(2)}`
       : `💵 *Payment Due:* R ${booking.amount.toFixed(2)}`;
 
     const locationName = booking.locationName || 'Dissafyt Studio - Bernie';
@@ -580,19 +764,25 @@ export class WhatsAppService {
       `${directionsUrl}`,
       paymentLine,
       ``,
-      booking.amount > 0 && !booking.isSubscriptionCovered
+      booking.amount > 0 && !booking.isSubscriptionCovered && !booking.isPaid
         ? `👉 *Settle Online (PayFast Pay-Me):*\n${payMeLink}\n\n_Or pay via card machine in the chair on arrival._`
         : `See you in the chair!`,
     ].join('\n');
 
-    return this.sendInteractiveButtons(
+    return this.sendWithTemplateFallback(
       to,
-      body,
-      [
-        { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-        { id: 'btn_studio_info', title: '📍 Directions' },
-      ],
-      'Booking Confirmed'
+      process.env.WHATSAPP_TPL_BOOKING_CONFIRMED,
+      [booking.customerName, booking.serviceName, booking.barberName, booking.dateTimeFormatted, locationName],
+      () =>
+        this.sendInteractiveButtons(
+          to,
+          body,
+          [
+            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+            { id: 'btn_studio_info', title: '📍 Directions' },
+          ],
+          'Booking Confirmed'
+        )
     );
   }
 
@@ -637,14 +827,307 @@ export class WhatsAppService {
       `Please arrive 5 minutes early. If you need to reschedule or talk to Curtis, tap below.`,
     ].join('\n');
 
-    return this.sendInteractiveButtons(
+    return this.sendWithTemplateFallback(
       to,
-      body,
-      [
-        { id: 'btn_on_my_way', title: '✅ On My Way' },
-        { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
-      ],
-      '2-Hour Reminder'
+      process.env.WHATSAPP_TPL_BOOKING_REMINDER,
+      [booking.customerName, booking.serviceName, booking.barberName, `${booking.timeFormatted} SAST`, locationName],
+      () =>
+        this.sendInteractiveButtons(
+          to,
+          body,
+          [
+            { id: 'btn_on_my_way', title: '✅ On My Way' },
+            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+          ],
+          '2-Hour Reminder'
+        )
+    );
+  }
+
+  /**
+   * Sends paid commerce order confirmation on WhatsApp (mirrors EmailService.sendOrderConfirmation).
+   */
+  static async sendOrderConfirmation(
+    to: string,
+    payload: {
+      orderNumber: string;
+      customerName: string;
+      itemsSummary: string;
+      total: number;
+      trackingUrl?: string;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const url = payload.trackingUrl || `${getCanonicalSiteUrl()}/account`;
+    const body = [
+      `🛍️ *DISSAFYT // ORDER CONFIRMED*`,
+      ``,
+      `Hi *${payload.customerName}*, thank you for your order!`,
+      ``,
+      `🧾 *Order #:* ${payload.orderNumber}`,
+      `📦 *Items:* ${payload.itemsSummary}`,
+      `💳 *Total Paid:* R ${payload.total.toFixed(2)}`,
+      ``,
+      `Track your order & fulfillment updates:`,
+      `${url}`,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_ORDER_CONFIRMED,
+      [payload.customerName, payload.orderNumber, `R ${payload.total.toFixed(2)}`],
+      () =>
+        this.sendInteractiveButtons(
+          to,
+          body,
+          [
+            { id: 'btn_talk_curtis', title: '💬 Concierge Help' },
+            { id: 'btn_book_flow', title: '✂️ Book Haircut' },
+          ],
+          'Order Confirmed'
+        )
+    );
+  }
+
+  /**
+   * Sends pre-order deposit receipt on WhatsApp (mirrors EmailService.sendPreorderDepositReceipt).
+   */
+  static async sendPreorderDepositReceipt(
+    to: string,
+    payload: {
+      orderNumber: string;
+      customerName: string;
+      itemsSummary: string;
+      depositPaid: number;
+      balanceDue: number;
+      trackingUrl?: string;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const url = payload.trackingUrl || `${getCanonicalSiteUrl()}/account`;
+    const body = [
+      `🔥 *DISSAFYT // PRE-ORDER DEPOSIT LOCKED*`,
+      ``,
+      `Hi *${payload.customerName}*, your manufacturing spot is reserved!`,
+      ``,
+      `🧾 *Order #:* ${payload.orderNumber}`,
+      `👕 *Garments:* ${payload.itemsSummary}`,
+      `✅ *Deposit Paid:* R ${payload.depositPaid.toFixed(2)}`,
+      `⏳ *Balance Due on Drop Readiness:* R ${payload.balanceDue.toFixed(2)}`,
+      ``,
+      `View your order:`,
+      `${url}`,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_PREORDER_DEPOSIT,
+      [payload.customerName, payload.orderNumber, `R ${payload.depositPaid.toFixed(2)}`, `R ${payload.balanceDue.toFixed(2)}`],
+      () =>
+        this.sendInteractiveButtons(
+          to,
+          body,
+          [{ id: 'btn_talk_curtis', title: '💬 Concierge Help' }],
+          'Pre-Order Reserved'
+        )
+    );
+  }
+
+  /**
+   * Sends pre-order balance settled receipt on WhatsApp (mirrors EmailService.sendPreorderBalanceSettledReceipt).
+   */
+  static async sendPreorderBalanceSettledReceipt(
+    to: string,
+    payload: {
+      orderNumber: string;
+      customerName: string;
+      totalPaid: number;
+      balanceSettled: number;
+      trackingUrl?: string;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const url = payload.trackingUrl || `${getCanonicalSiteUrl()}/account`;
+    const body = [
+      `✅ *DISSAFYT // ORDER FULLY SETTLED*`,
+      ``,
+      `Hi *${payload.customerName}*, your remaining balance of *R ${payload.balanceSettled.toFixed(2)}* for Order *#${payload.orderNumber}* has been received.`,
+      ``,
+      `💳 *Total Paid:* R ${payload.totalPaid.toFixed(2)}`,
+      ``,
+      `Track fulfillment & pickup:`,
+      `${url}`,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_PREORDER_SETTLED,
+      [payload.customerName, payload.orderNumber, `R ${payload.totalPaid.toFixed(2)}`],
+      () => this.sendTextMessage(to, body)
+    );
+  }
+
+  /**
+   * Sends batch unlocked PayFast settlement link on WhatsApp (mirrors EmailService.sendBatchUnlockedPaymentNotice).
+   */
+  static async sendBatchUnlockedPaymentNotice(
+    to: string,
+    payload: {
+      orderNumber: string;
+      customerName: string;
+      productName: string;
+      totalAmount: number;
+      paymentUrl: string;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const body = [
+      `🚀 *BATCH UNLOCKED // SETTLEMENT READY*`,
+      ``,
+      `Hi *${payload.customerName}*, the *${payload.productName}* drop batch has hit target and unlocked!`,
+      ``,
+      `🧾 *Order #:* ${payload.orderNumber}`,
+      `💳 *Amount Due:* R ${payload.totalAmount.toFixed(2)}`,
+      ``,
+      `👉 *Complete Your 48h Settlement on PayFast:*`,
+      `${payload.paymentUrl}`,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_BATCH_UNLOCKED,
+      [payload.customerName, payload.productName, payload.orderNumber, `R ${payload.totalAmount.toFixed(2)}`, payload.paymentUrl],
+      () =>
+        this.sendInteractiveButtons(
+          to,
+          body,
+          [{ id: 'btn_talk_curtis', title: '💬 Concierge Help' }],
+          'Batch Unlocked'
+        )
+    );
+  }
+
+  /**
+   * Sends courier shipping & waybill alert on WhatsApp (mirrors EmailService.sendShippingUpdate).
+   */
+  static async sendShippingUpdate(
+    to: string,
+    payload: {
+      orderNumber: string;
+      customerName: string;
+      courierName: string;
+      trackingNumber: string;
+      destinationCity: string;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const body = [
+      `🚚 *DISSAFYT // ORDER DISPATCHED*`,
+      ``,
+      `Hi *${payload.customerName}*, your Order *#${payload.orderNumber}* is on the move to *${payload.destinationCity}*!`,
+      ``,
+      `📦 *Courier:* ${payload.courierName}`,
+      `🔎 *Waybill / Tracking:* \`${payload.trackingNumber}\``,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_SHIPPING_UPDATE,
+      [payload.customerName, payload.orderNumber, payload.courierName, payload.trackingNumber],
+      () => this.sendTextMessage(to, body)
+    );
+  }
+
+  /**
+   * Sends Founder's Pass activation welcome on WhatsApp (mirrors FounderPassService email).
+   */
+  static async sendFounderPassWelcome(
+    to: string,
+    payload: {
+      customerName: string;
+      passNumber: string;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const body = [
+      `👑 *WELCOME TO THE FOUNDER'S CIRCLE*`,
+      ``,
+      `Hey *${payload.customerName}*, your Dissafyt Founder Pass (\`${payload.passNumber}\`) is now active with *12 Master Haircuts* included!`,
+      ``,
+      `Book online at ${getCanonicalSiteUrl()}/book or right here in WhatsApp by tapping *Book Haircut*.`,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_FOUNDER_WELCOME,
+      [payload.customerName, payload.passNumber],
+      () =>
+        this.sendInteractiveButtons(
+          to,
+          body,
+          [
+            { id: 'btn_book_flow', title: '✂️ Book First Cut' },
+            { id: 'btn_talk_curtis', title: '💬 Talk with Curtis' },
+          ],
+          'Founder Pass Active'
+        )
+    );
+  }
+
+  /**
+   * Sends Founder's Pass cut redemption confirmation on WhatsApp (mirrors FounderPassService email).
+   */
+  static async sendFounderPassRedemption(
+    to: string,
+    payload: {
+      customerName: string;
+      passNumber: string;
+      cutNumber: number;
+      cutsRemaining: number;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const body = [
+      `✂️ *FOUNDER PASS CUT #${payload.cutNumber} REDEEMED*`,
+      ``,
+      `Hey *${payload.customerName}*, 1 haircut has been redeemed from Pass \`${payload.passNumber}\` (R 0.00 charged).`,
+      ``,
+      `💎 *Remaining Balance:* ${payload.cutsRemaining} of 12 cuts available.`,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_FOUNDER_REDEEM,
+      [payload.customerName, String(payload.cutNumber), payload.passNumber, String(payload.cutsRemaining)],
+      () => this.sendTextMessage(to, body)
+    );
+  }
+
+  /**
+   * Sends proactive WhatsApp alert if a VIP membership recurring debit bounces (`past_due`).
+   */
+  static async sendSubscriptionBouncedAlert(
+    to: string,
+    payload: {
+      customerName: string;
+      planName: string;
+      amount: number;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const accountUrl = `${getCanonicalSiteUrl()}/account`;
+    const body = [
+      `⚠️ *VIP MEMBERSHIP PAYMENT BOUNCED*`,
+      ``,
+      `Hi *${payload.customerName}*, your monthly debit order of *R ${payload.amount.toFixed(2)}* for *${payload.planName}* was declined by your bank.`,
+      ``,
+      `Your included R0.00 cuts are paused until settled. Click below to pay & reactivate in 1 tap:`,
+      `${accountUrl}`,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_SUB_BOUNCED,
+      [payload.customerName, payload.planName, `R ${payload.amount.toFixed(2)}`, accountUrl],
+      () =>
+        this.sendInteractiveButtons(
+          to,
+          body,
+          [{ id: 'btn_talk_curtis', title: '💬 Talk with Curtis' }],
+          'Membership Past Due'
+        )
     );
   }
 }

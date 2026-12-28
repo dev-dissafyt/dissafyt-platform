@@ -3,6 +3,7 @@ import { StudioService } from '../studio/studio-service';
 import { BrandService } from '../studio/brand-service';
 import { AuditService } from '../audit/audit-service';
 import { EmailService } from '../notifications/email-service';
+import { WhatsAppService } from '../whatsapp/whatsapp-service';
 import { getCanonicalSiteUrl } from '../config/domains.config';
 import { BatchBudgetService } from './batch-budget-service';
 
@@ -45,6 +46,7 @@ export interface OrderWithItems extends Order {
   order_items: OrderItem[];
   customer_email?: string;
   customer_name?: string;
+  customer_phone?: string | null;
 }
 
 export const GUEST_USER_ID = '5554892b-dd35-4778-81cc-98da343dfbae';
@@ -603,31 +605,35 @@ export class OrderService {
       }
     }
 
-    // 4. Dispatch Sovereign Confirmation & Digital Receipt via EmailService
+    // 4. Dispatch Sovereign Confirmation & Digital Receipt via EmailService + WhatsAppService
     try {
       let recipientEmail = order.customer_email || (order.shipping_address as any)?.recipient_email;
       let recipientName = order.customer_name || (order.shipping_address as any)?.recipient_name || 'Valued Collector';
+      let recipientPhone = (order.shipping_address as any)?.recipient_phone || '';
 
-      if (!recipientEmail && order.user_id && order.user_id !== '00000000-0000-0000-0000-000000000000' && order.user_id !== GUEST_USER_ID) {
+      if ((!recipientEmail || !recipientPhone) && order.user_id && order.user_id !== '00000000-0000-0000-0000-000000000000' && order.user_id !== GUEST_USER_ID) {
         const { data: userProfile } = await admin
           .from('profiles')
-          .select('email, full_name')
+          .select('email, full_name, phone')
           .eq('id', order.user_id)
           .maybeSingle();
-        if (userProfile?.email) {
-          recipientEmail = userProfile.email;
+        if (userProfile) {
+          if (!recipientEmail && userProfile.email) recipientEmail = userProfile.email;
           if (userProfile.full_name) recipientName = userProfile.full_name;
+          if (!recipientPhone && userProfile.phone) recipientPhone = userProfile.phone;
         }
       }
 
-      if (recipientEmail) {
-        const emailItems = (order.order_items || []).map((i: any) => ({
-          name: i.product_name,
-          quantity: i.quantity,
-          price: Number(i.unit_price),
-          total: Number(i.total_price),
-        }));
+      const emailItems = (order.order_items || []).map((i: any) => ({
+        name: i.product_name,
+        quantity: i.quantity,
+        price: Number(i.unit_price),
+        total: Number(i.total_price),
+      }));
+      const itemsSummary =
+        emailItems.map((i: any) => `${i.quantity}x ${i.name}`).join(', ') || 'Dissafyt Order';
 
+      if (recipientEmail) {
         if (isMilestoneDeposit) {
           await EmailService.sendPreorderDepositReceipt({
             orderNumber: order.order_number,
@@ -656,8 +662,29 @@ export class OrderService {
           });
         }
       }
+
+      if (recipientPhone) {
+        if (isMilestoneDeposit) {
+          await WhatsAppService.sendPreorderDepositReceipt(recipientPhone, {
+            orderNumber: order.order_number,
+            customerName: recipientName,
+            itemsSummary,
+            depositPaid: amountPaid,
+            balanceDue,
+            trackingUrl: `https://dissafyt.com/account/orders?order_id=${order.id}`,
+          }).catch((waErr) => console.warn('[OrderService] WhatsApp deposit receipt warning:', waErr));
+        } else {
+          await WhatsAppService.sendOrderConfirmation(recipientPhone, {
+            orderNumber: order.order_number,
+            customerName: recipientName,
+            itemsSummary,
+            total: Number(order.total),
+            trackingUrl: `https://dissafyt.com/account/orders?order_id=${order.id}`,
+          }).catch((waErr) => console.warn('[OrderService] WhatsApp order confirmation warning:', waErr));
+        }
+      }
     } catch (mailErr) {
-      console.warn('[OrderService] Warning: Failed to dispatch order confirmation email:', mailErr);
+      console.warn('[OrderService] Warning: Failed to dispatch order confirmation notifications:', mailErr);
     }
 
     // 5. If this order contained pre-order garments, notify all previous backers of the drop update
@@ -761,20 +788,22 @@ export class OrderService {
       console.warn('[OrderService] Audit log warning:', auditErr);
     }
 
-    // 3. Dispatch final settlement receipt email
+    // 3. Dispatch final settlement receipt email + WhatsApp
     try {
       let recipientEmail = updatedOrder.customer_email || (updatedOrder.shipping_address as any)?.recipient_email;
       let recipientName = updatedOrder.customer_name || (updatedOrder.shipping_address as any)?.recipient_name || 'Valued Collector';
+      let recipientPhone = (updatedOrder.shipping_address as any)?.recipient_phone || '';
 
-      if (!recipientEmail && updatedOrder.user_id && updatedOrder.user_id !== GUEST_USER_ID) {
+      if ((!recipientEmail || !recipientPhone) && updatedOrder.user_id && updatedOrder.user_id !== GUEST_USER_ID) {
         const { data: profile } = await admin
           .from('profiles')
-          .select('email, full_name')
+          .select('email, full_name, phone')
           .eq('id', updatedOrder.user_id)
           .maybeSingle();
-        if (profile?.email) {
-          recipientEmail = profile.email;
+        if (profile) {
+          if (!recipientEmail && profile.email) recipientEmail = profile.email;
           if (profile.full_name) recipientName = profile.full_name;
+          if (!recipientPhone && profile.phone) recipientPhone = profile.phone;
         }
       }
 
@@ -801,8 +830,18 @@ export class OrderService {
           trackingUrl: `https://dissafyt.com/account/orders?order_id=${updatedOrder.id}`,
         });
       }
+
+      if (recipientPhone) {
+        await WhatsAppService.sendPreorderBalanceSettledReceipt(recipientPhone, {
+          orderNumber: updatedOrder.order_number,
+          customerName: recipientName,
+          totalPaid: newTotalPaid,
+          balanceSettled: params.amountPaid,
+          trackingUrl: `https://dissafyt.com/account/orders?order_id=${updatedOrder.id}`,
+        }).catch((waErr) => console.warn('[OrderService] WhatsApp balance settled warning:', waErr));
+      }
     } catch (mailErr) {
-      console.warn('[OrderService] Warning: Failed to dispatch balance settled receipt email:', mailErr);
+      console.warn('[OrderService] Warning: Failed to dispatch balance settled receipt notifications:', mailErr);
     }
 
     return {
@@ -1079,21 +1118,33 @@ export class OrderService {
     if (status === 'shipped') {
       try {
         const recipientEmail = (order.shipping_address as any)?.recipient_email;
+        const recipientPhone = (order as any).customer_phone || (order.shipping_address as any)?.recipient_phone;
         const recipientName = (order.shipping_address as any)?.recipient_name || 'Customer';
         const trackingNum = (order as any).tracking_number || (order as any).waybill_number || `EXP-${order.order_number}`;
+        const courierName = (order as any).courier_name || 'Express Courier';
+        const destinationCity = (order.shipping_address as any)?.city || 'your door';
 
         if (recipientEmail) {
           await EmailService.sendShippingUpdate({
             orderNumber: order.order_number,
             customerName: recipientName,
             customerEmail: recipientEmail,
-            courierName: (order as any).courier_name || 'Express Courier',
+            courierName,
             trackingNumber: trackingNum,
-            destinationCity: (order.shipping_address as any)?.city || 'your door',
+            destinationCity,
           });
         }
+        if (recipientPhone) {
+          await WhatsAppService.sendShippingUpdate(recipientPhone, {
+            orderNumber: order.order_number,
+            customerName: recipientName,
+            courierName,
+            trackingNumber: trackingNum,
+            destinationCity,
+          }).catch((waErr) => console.warn('[OrderService] WhatsApp shipping update warning:', waErr));
+        }
       } catch (shipErr) {
-        console.warn('[OrderService] Warning: Failed to send shipping update email:', shipErr);
+        console.warn('[OrderService] Warning: Failed to send shipping update notifications:', shipErr);
       }
     }
 
@@ -1276,6 +1327,7 @@ export class OrderService {
 
         const paymentUrl = order.paymentUrl;
         const customerEmail = order.customer_email || (order.shipping_address as any)?.recipient_email;
+        const customerPhone = order.customer_phone || (order.shipping_address as any)?.recipient_phone;
         const customerName = order.customer_name || (order.shipping_address as any)?.recipient_name || 'Collector';
 
         if (customerEmail) {
@@ -1293,6 +1345,16 @@ export class OrderService {
           } catch (mailErr) {
             console.error(`Failed to send batch email to ${customerEmail}:`, mailErr);
           }
+        }
+
+        if (customerPhone) {
+          await WhatsAppService.sendBatchUnlockedPaymentNotice(customerPhone, {
+            orderNumber: order.order_number,
+            customerName,
+            productName: product.name,
+            totalAmount: Number(order.total),
+            paymentUrl,
+          }).catch((waErr) => console.warn(`Failed to send batch WhatsApp to ${customerPhone}:`, waErr));
         }
 
         // Mark order as batch_payment_requested with notification timestamp

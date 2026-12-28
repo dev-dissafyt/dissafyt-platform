@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { getSupabaseAdminClient, Payment } from '@dissafyt/database';
 import { OrderService, GUEST_USER_ID } from './order-service';
 import { AuditService } from '../audit/audit-service';
+import { WhatsAppService } from '../whatsapp/whatsapp-service';
 
 export interface PayfastNotifyPayload {
   m_payment_id?: string;
@@ -424,7 +425,7 @@ export class PayfastService {
                   updated_at: new Date().toISOString(),
                 })
                 .eq('id', orderId)
-                .select('*, service:services(name), customer:profiles(email, full_name)')
+                .select('*, service:services(name), staff:staff(display_name, location_id), customer:profiles(email, full_name, phone)')
                 .single();
 
               if (bkErr) {
@@ -448,6 +449,53 @@ export class PayfastService {
                   });
                 } catch (auditErr) {
                   console.warn('Booking payment audit log warning:', auditErr);
+                }
+
+                // Dispatch WhatsApp confirmation with Paid status and studio directions
+                try {
+                  let clientPhone = (updatedBooking as any)?.customer?.phone;
+                  if (!clientPhone && updatedBooking?.notes) {
+                    const match = updatedBooking.notes.match(/(?:27|0)\d{9}/);
+                    if (match) clientPhone = match[0];
+                  }
+                  if (clientPhone) {
+                    const locId = (updatedBooking as any).location_id || (updatedBooking as any).staff?.location_id || 'loc-cpt-flagship';
+                    const { data: locRow } = await admin
+                      .from('locations')
+                      .select('name, address, city, google_maps_url')
+                      .eq('id', locId)
+                      .maybeSingle();
+
+                    const locAddress = locRow?.address
+                      ? `${locRow.address}${locRow.city ? `, ${locRow.city}` : ''}`
+                      : '1 Norwalk Way, Bernadino Heights, Kraaifontein, 7570';
+
+                    const dateTimeFormatted = new Date(updatedBooking.start_time).toLocaleString('en-ZA', {
+                      timeZone: 'Africa/Johannesburg',
+                      weekday: 'short',
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                    });
+
+                    await WhatsAppService.sendBookingConfirmation(clientPhone, {
+                      id: orderId,
+                      customerName: (updatedBooking as any)?.customer?.full_name || payload.name_first || 'Client',
+                      serviceName: (updatedBooking as any)?.service?.name || 'Classic Haircut',
+                      barberName: (updatedBooking as any)?.staff?.display_name || 'Assigned Barber',
+                      dateTimeFormatted: `${dateTimeFormatted} SAST`,
+                      amount,
+                      isPaid: true,
+                      locationName: locRow?.name || 'Dissafyt Studio - Bernie',
+                      locationAddress: locAddress,
+                      googleMapsUrl: locRow?.google_maps_url || undefined,
+                      directionsUrl: locRow?.google_maps_url || undefined,
+                    });
+                  }
+                } catch (waErr) {
+                  console.warn('Booking WhatsApp confirmation warning:', waErr);
                 }
               }
             }
@@ -592,6 +640,27 @@ export class PayfastService {
             }
 
             console.warn(`[PayFast Webhook] Subscription ${resolvedSub.id} marked past_due after payment bounce.`);
+
+            // Proactively alert subscriber on WhatsApp if phone exists
+            try {
+              if (resolvedSub.user_id) {
+                const { data: subProfile } = await admin
+                  .from('profiles')
+                  .select('full_name, phone')
+                  .eq('id', resolvedSub.user_id)
+                  .maybeSingle();
+
+                if (subProfile?.phone) {
+                  await WhatsAppService.sendSubscriptionBouncedAlert(subProfile.phone, {
+                    customerName: subProfile.full_name || 'Member',
+                    planName: resolvedSub.plan_name || 'VIP Membership',
+                    amount: amount || Number(resolvedSub.price || 190),
+                  });
+                }
+              }
+            } catch (waErr) {
+              console.warn('Subscription bounce WhatsApp alert warning:', waErr);
+            }
           }
         }
       }

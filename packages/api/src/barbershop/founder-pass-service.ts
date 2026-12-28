@@ -1,5 +1,6 @@
 import { getSupabaseAdminClient, FounderPass, FounderPassRedemption, FounderPassCampaignSettings } from '@dissafyt/database';
 import { EmailService } from '../notifications/email-service';
+import { WhatsAppService } from '../whatsapp/whatsapp-service';
 import { AuditService } from '../audit/audit-service';
 
 export const DEFAULT_CAMPAIGN_SETTINGS: FounderPassCampaignSettings = {
@@ -570,6 +571,13 @@ export class FounderPassService {
         html: EmailService['renderShell'](emailContent, `Founder Pass activated for ${pass.customer_name}. Pass #${pass.pass_number}.`),
         tags: [{ name: 'category', value: 'founder_pass_active' }],
       });
+
+      if (pass.customer_phone) {
+        await WhatsAppService.sendFounderPassWelcome(pass.customer_phone, {
+          customerName: pass.customer_name,
+          passNumber: pass.pass_number,
+        }).catch((waErr) => console.warn('Failed to send founder welcome WhatsApp:', waErr));
+      }
     } catch (err) {
       console.warn('Failed to send founder welcome email:', err);
     }
@@ -630,6 +638,15 @@ export class FounderPassService {
         html: EmailService['renderShell'](emailContent, `Cut #${cutNumber} redeemed on pass ${pass.pass_number}. ${cutsRemaining} cuts remaining.`),
         tags: [{ name: 'category', value: 'founder_pass_redemption' }],
       });
+
+      if (pass.customer_phone) {
+        await WhatsAppService.sendFounderPassRedemption(pass.customer_phone, {
+          customerName: pass.customer_name,
+          passNumber: pass.pass_number,
+          cutNumber,
+          cutsRemaining,
+        }).catch((waErr) => console.warn('Failed to send cut redemption WhatsApp:', waErr));
+      }
     } catch (err) {
       console.warn('Failed to send cut redemption email:', err);
     }

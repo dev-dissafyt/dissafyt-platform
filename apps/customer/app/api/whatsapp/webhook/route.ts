@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
   WhatsAppService,
+  WhatsAppStatusEvent,
   DEFAULT_VERIFY_TOKEN,
   WHATSAPP_FLOW_ID,
   BarbershopService,
@@ -12,7 +13,7 @@ import { getSupabaseAdminClient } from '@dissafyt/database';
 
 export const dynamic = 'force-dynamic';
 
-const CURTIS_PHONE = process.env.ADMIN_ALERT_PHONE || '27818082570';
+const CURTIS_PHONE = process.env.ADMIN_ALERT_PHONE || process.env.HUMAN_WHATSAPP_NUMBER || '27818082570';
 
 /**
  * GET /api/whatsapp/webhook
@@ -65,6 +66,35 @@ export async function POST(request: NextRequest) {
     const changes = entry?.changes?.[0];
     const value = changes?.value;
 
+    // Digest outbound delivery status webhooks (sent, delivered, read, failed)
+    if (Array.isArray(value?.statuses) && value.statuses.length > 0) {
+      const statuses = value.statuses as WhatsAppStatusEvent[];
+      for (const st of statuses) {
+        if (st.status === 'failed') {
+          console.warn(`[WhatsApp Delivery Failed] Message ${st.id} -> ${st.recipient_id}:`, st.errors);
+          await AuditService.recordLog({
+            actor_id: null,
+            actor_email: `${st.recipient_id}@whatsapp.dissafyt.com`,
+            actor_role: 'customer',
+            action: 'whatsapp.delivery_failed',
+            entity_type: 'whatsapp_message',
+            entity_id: st.id,
+            entity_name: st.recipient_id,
+            changes: {
+              status: st.status,
+              errors: st.errors || [],
+              conversation: st.conversation,
+              timestamp: st.timestamp,
+            },
+          }).catch(() => {});
+        }
+      }
+
+      if (!value?.messages || value.messages.length === 0) {
+        return NextResponse.json({ status: 'statuses_processed', count: statuses.length }, { status: 200 });
+      }
+    }
+
     // Acknowledge receipt immediately as required by Meta (within 3 seconds)
     if (!value?.messages || value.messages.length === 0) {
       return NextResponse.json({ status: 'ignored' }, { status: 200 });
@@ -77,6 +107,39 @@ export async function POST(request: NextRequest) {
     const messageType = message.type;
 
     console.log(`[WhatsApp Inbound] From: ${fromPhone} (${senderName}), Type: ${messageType}`);
+
+    // Mark message as read immediately per Meta v23.0 best practices
+    if (message.id) {
+      WhatsAppService.markMessageAsRead(message.id).catch(() => {});
+    }
+
+    // Digest inbound payload into Audit Logs so every message to the business number is recorded
+    const inboundSummary =
+      messageType === 'text'
+        ? message.text?.body || ''
+        : messageType === 'interactive'
+          ? message.interactive?.button_reply?.title ||
+            message.interactive?.list_reply?.title ||
+            (message.interactive?.type === 'nfm_reply' ? 'WhatsApp Flow Submitted' : 'Interactive Reply')
+          : messageType === 'button'
+            ? message.button?.text || message.button?.payload || 'Template Quick Reply'
+            : `[${messageType} message]`;
+
+    await AuditService.recordLog({
+      actor_id: null,
+      actor_email: `${fromPhone}@whatsapp.dissafyt.com`,
+      actor_role: 'customer',
+      action: 'whatsapp.inbound_message',
+      entity_type: 'whatsapp_conversation',
+      entity_id: fromPhone,
+      entity_name: senderName,
+      changes: {
+        message_id: message.id,
+        message_type: messageType,
+        summary: inboundSummary.slice(0, 500),
+        timestamp: message.timestamp,
+      },
+    }).catch((err) => console.warn('[WhatsApp Webhook] Inbound audit digest warning:', err));
 
     // =========================================================================
     // CASE 1: WhatsApp Flow Submission (interactive.nfm_reply)
@@ -652,11 +715,51 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ status: 'pay_link_sent' }, { status: 200 });
       }
 
+      const rawText = (message.text?.body || '').trim();
+      const isSimpleGreeting = /^(hi|hello|hey|menu|start|yo|sup|howzit|good morning|good afternoon|good evening)[!.\s]*$/i.test(rawText);
+
+      // Forward substantive unmatched client inquiries directly to Curtis so nothing is lost
+      if (!isSimpleGreeting && rawText.length > 0 && CURTIS_PHONE && CURTIS_PHONE !== fromPhone) {
+        await WhatsAppService.sendTextMessage(
+          CURTIS_PHONE,
+          `📩 *INBOUND WHATSAPP MESSAGE*\n\n*From:* ${senderName} (+${fromPhone})\n*Message:* "${rawText}"\n\nReply directly: https://wa.me/${fromPhone}`
+        ).catch((err) => console.warn('[WhatsApp Webhook] Failed to forward inbound text to admin:', err));
+      }
+
       // Default: Send Interactive Main Menu
       await WhatsAppService.sendMainMenu(fromPhone, senderName);
       return NextResponse.json({ status: 'menu_sent' }, { status: 200 });
     }
 
+    // =========================================================================
+    // CASE 4: Quick-Reply Buttons from Meta v23.0 Utility Templates
+    // =========================================================================
+    if (messageType === 'button') {
+      const btnText = (message.button?.text || message.button?.payload || '').toLowerCase();
+      if (btnText.includes('book')) {
+        await WhatsAppService.sendBookingFlowMessage(fromPhone, WHATSAPP_FLOW_ID);
+        return NextResponse.json({ status: 'template_book_flow_sent' }, { status: 200 });
+      }
+      if (btnText.includes('talk') || btnText.includes('curtis') || btnText.includes('help') || btnText.includes('support')) {
+        if (CURTIS_PHONE && CURTIS_PHONE !== fromPhone) {
+          await WhatsAppService.sendTextMessage(
+            CURTIS_PHONE,
+            `📲 *TEMPLATE SUPPORT REQUEST*\n\nClient: *${senderName}* (+${fromPhone})\nClicked: "${message.button?.text || message.button?.payload}"\nReply: https://wa.me/${fromPhone}`
+          ).catch(() => {});
+        }
+      }
+      await WhatsAppService.sendMainMenu(fromPhone, senderName);
+      return NextResponse.json({ status: 'template_button_processed' }, { status: 200 });
+    }
+
+    // Fallback for media/voice/image/document messages: forward alert & reply with menu
+    if (CURTIS_PHONE && CURTIS_PHONE !== fromPhone) {
+      await WhatsAppService.sendTextMessage(
+        CURTIS_PHONE,
+        `📎 *INBOUND WHATSAPP (${messageType.toUpperCase()})*\n\n*From:* ${senderName} (+${fromPhone})\n\nOpen thread to inspect & reply: https://wa.me/${fromPhone}`
+      ).catch(() => {});
+    }
+    await WhatsAppService.sendMainMenu(fromPhone, senderName);
     return NextResponse.json({ status: 'processed' }, { status: 200 });
   } catch (err: any) {
     console.error('WhatsApp Webhook handler error:', err);

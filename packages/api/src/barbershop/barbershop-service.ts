@@ -1,6 +1,7 @@
 import { getSupabaseAdminClient, BarberService, Booking, BookingWithDetails, Staff, BookingStatus, BarbershopLocation, ServiceLocation } from '@dissafyt/database';
 import { AuditService } from '../audit/audit-service';
 import { EmailService } from '../notifications/email-service';
+import { WhatsAppService } from '../whatsapp/whatsapp-service';
 import { StaffVaultService } from '../security/staff-vault';
 
 export const SAST_TIMEZONE = 'Africa/Johannesburg';
@@ -1416,7 +1417,7 @@ export class BarbershopService {
     try {
       const { data: customerProfile } = await admin
         .from('profiles')
-        .select('email, full_name')
+        .select('email, full_name, phone')
         .eq('id', input.customer_id)
         .maybeSingle();
 
@@ -1470,6 +1471,40 @@ export class BarbershopService {
           paymentStatus: bookingResult.payment_status || 'pending',
           bookingUrl: `https://dissafyt.com/account/bookings?id=${bookingResult.id}`,
         });
+      }
+
+      // Mirror confirmation via WhatsApp when booking is immediately confirmed (e.g. Membership / Founder Pass / in-chair)
+      // PayFast online bookings send WhatsApp confirmation upon PayFast ITN settlement so unpaid aborts aren't confirmed prematurely.
+      if (bookingResult.status === 'confirmed') {
+        let clientPhone = customerProfile?.phone;
+        if (!clientPhone && bookingResult.notes) {
+          const match = bookingResult.notes.match(/(?:27|0)\d{9}/);
+          if (match) clientPhone = match[0];
+        }
+        if (clientPhone) {
+          const dateTimeFormatted = new Date(bookingResult.start_time).toLocaleString('en-ZA', {
+            timeZone: SAST_TIMEZONE,
+            weekday: 'short',
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          });
+          await WhatsAppService.sendBookingConfirmation(clientPhone, {
+            id: bookingResult.id,
+            customerName: customerProfile?.full_name || 'Client',
+            serviceName: serviceItem?.name || 'Studio Haircut',
+            barberName: staffName,
+            dateTimeFormatted: `${dateTimeFormatted} SAST`,
+            amount: Number(bookingResult.total_amount || 0),
+            isSubscriptionCovered: Boolean(bookingResult.is_subscription_covered || Number(bookingResult.total_amount) === 0),
+            locationName: locName,
+            locationAddress: locAddress,
+            googleMapsUrl: locMapsUrl,
+            directionsUrl: locMapsUrl,
+          }).catch((waErr) => console.warn('[BarbershopService] WhatsApp confirmation warning:', waErr));
+        }
       }
     } catch (mailErr) {
       console.warn('[BarbershopService] Warning: Failed to send booking confirmation email:', mailErr);
