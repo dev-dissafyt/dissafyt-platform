@@ -127,6 +127,15 @@ export function HaircutServicesSection({
             <span>Find Closest Branch</span>
           </Link>
         </div>
+
+        <div className="text-center">
+          <Link
+            href="/house-call"
+            className="text-xs font-mono text-zinc-400 hover:text-emerald-400 transition-colors underline underline-offset-4 decoration-zinc-700 hover:decoration-emerald-500"
+          >
+            Want a barber to come to you? Request a Mobile House Call →
+          </Link>
+        </div>
       </div>
     </section>
   );

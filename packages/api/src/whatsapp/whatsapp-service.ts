@@ -703,6 +703,7 @@ export class WhatsAppService {
           title: 'Barbershop & Booking',
           rows: [
             { id: 'menu_book', title: '✂️ Book Haircut', description: 'Pick branch, service, date & time slot' },
+            { id: 'menu_house_call', title: '🏠 House Call (Mobile)', description: 'Barber comes to you • Live travel quote' },
             { id: 'menu_bookings', title: '📅 My Bookings', description: 'View, reschedule, cancel or pay' },
             { id: 'menu_locations', title: '📍 Studios & Hours', description: 'Branch addresses, hours & maps' },
           ],

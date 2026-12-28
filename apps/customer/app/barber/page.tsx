@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { getSupabaseBrowserClient } from '@dissafyt/database';
 import { Card, CardHeader, CardTitle, CardContent, Button, Input, Label } from '@dissafyt/ui';
+import { BarberHouseCallPanel } from './components/house-call-panel';
 
 interface CashflowItem {
   bookingId: string;
@@ -414,6 +415,9 @@ export default function BarberPortalPage() {
             </CardContent>
           </Card>
         </div>
+
+        {/* Uber-Style Mobile House-Call Dispatch Panel */}
+        <BarberHouseCallPanel />
 
         {/* Tabs */}
         <div className="flex flex-wrap items-center gap-2 border-b border-stone-800 pb-2">

@@ -20,4 +20,5 @@ export * from './notifications/email-service';
 export * from './commerce/survey-service';
 export * from './commerce/batch-budget-service';
 export * from './security/staff-vault';
+export * from './dispatch';
 

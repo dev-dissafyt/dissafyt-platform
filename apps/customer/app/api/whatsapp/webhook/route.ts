@@ -7,6 +7,7 @@ import {
   DEFAULT_VERIFY_TOKEN,
   WHATSAPP_FLOW_ID,
   BarbershopService,
+  HouseCallService,
   AuditService,
   GUEST_USER_ID,
   FlowCrypto,
@@ -561,6 +562,65 @@ export async function POST(request: NextRequest) {
       if (actionId.startsWith('btn_pay_')) {
         await handlePayMenu(fromPhone, senderName, effectiveProfileId, actionId.replace('btn_pay_', ''));
         return NextResponse.json({ status: 'booking_pay_link_sent' }, { status: 200 });
+      }
+
+      if (actionId === 'menu_house_call') {
+        const siteUrl = getCanonicalSiteUrl();
+        await WhatsAppService.sendTextMessage(
+          fromPhone,
+          [
+            `🏠 *DISSAFYT MOBILE HOUSE CALL*`,
+            ``,
+            `Tap the *+* / *paperclip* button -> *Location* -> *Send your current location* right here in WhatsApp to see the nearest online barber, ETA, and live travel fee!`,
+            ``,
+            `Or request on the web:`,
+            `${siteUrl}/house-call`,
+          ].join('\n')
+        );
+        return NextResponse.json({ status: 'house_call_prompt_sent' }, { status: 200 });
+      }
+
+      if (actionId.startsWith('hc_accept_') || actionId.startsWith('hc_skip_')) {
+        const isAccept = actionId.startsWith('hc_accept_');
+        const requestId = actionId.replace(isAccept ? 'hc_accept_' : 'hc_skip_', '');
+        const cleanPhone = WhatsAppService.formatPhoneNumber(fromPhone);
+        const localPhone = cleanPhone.startsWith('27') ? `0${cleanPhone.slice(2)}` : cleanPhone;
+        const admin = getSupabaseAdminClient();
+        const { data: staff } = await admin
+          .from('staff')
+          .select('id, display_name')
+          .or(`phone.eq.${cleanPhone},phone.eq.+${cleanPhone},phone.eq.${localPhone}`)
+          .limit(1)
+          .maybeSingle();
+
+        if (!staff) {
+          await WhatsAppService.sendTextMessage(fromPhone, '⚠️ Your WhatsApp number is not linked to an active barber profile.');
+          return NextResponse.json({ status: 'hc_staff_not_found' }, { status: 200 });
+        }
+
+        const res = isAccept
+          ? await HouseCallService.acceptOffer(requestId, staff.id)
+          : await HouseCallService.skipOffer(requestId, staff.id);
+
+        await WhatsAppService.sendTextMessage(
+          fromPhone,
+          res.success
+            ? isAccept
+              ? `✅ *Accepted!* The client has received your details & 4-digit Arrival PIN. Open ${getCanonicalSiteUrl()}/barber to mark En Route, Arrived, and verify the PIN.`
+              : `⏭️ Offer skipped — passed to the next closest barber.`
+            : `⚠️ ${res.error || 'Could not update offer.'}`
+        );
+        return NextResponse.json({ status: isAccept ? 'hc_accepted' : 'hc_skipped' }, { status: 200 });
+      }
+
+      if (actionId.startsWith('hc_rate_')) {
+        const rest = actionId.replace('hc_rate_', '');
+        const lastUnderscore = rest.lastIndexOf('_');
+        const reqId = rest.slice(0, lastUnderscore);
+        const stars = parseInt(rest.slice(lastUnderscore + 1), 10) || 5;
+        await HouseCallService.submitRating({ requestId: reqId, role: 'client', rating: stars });
+        await WhatsAppService.sendTextMessage(fromPhone, `🙏 Thanks for rating your cut *${stars}/5 stars*!`);
+        return NextResponse.json({ status: 'hc_rated' }, { status: 200 });
       }
 
       if (actionId === 'menu_locations' || actionId === 'btn_studio_info') {
@@ -1175,6 +1235,57 @@ export async function POST(request: NextRequest) {
       }
       await WhatsAppService.sendMainMenu(fromPhone, profile?.full_name || senderName);
       return NextResponse.json({ status: 'template_button_processed' }, { status: 200 });
+    }
+
+    // =========================================================================
+    // CASE 3B: WhatsApp Shared Location Pin -> Live Mobile House-Call Quote!
+    // =========================================================================
+    if (messageType === 'location' && message.location) {
+      const lat = Number(message.location.latitude);
+      const lng = Number(message.location.longitude);
+      const locLabel = message.location.address || message.location.name || `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
+
+      const services = (await BarbershopService.listServices()).filter((s) => s.is_active && !s.is_subscription);
+      const defaultService = services.sort((a, b) => Number(a.price) - Number(b.price))[0];
+
+      if (defaultService && Number.isFinite(lat) && Number.isFinite(lng)) {
+        const est = await HouseCallService.estimateHouseCall({
+          clientLat: lat,
+          clientLng: lng,
+          serviceId: defaultService.id,
+        });
+
+        const siteUrl = getCanonicalSiteUrl();
+        if (est.available && est.quote) {
+          const q = est.quote;
+          await WhatsAppService.sendTextMessage(
+            fromPhone,
+            [
+              `📍 *MOBILE BARBER QUOTE NEAR YOU*`,
+              ``,
+              `• *Pin:* ${locLabel}`,
+              `• *Nearest Barber:* ${q.matchedBarber.displayName} (${q.matchedBarber.ratingAvg.toFixed(1)}★)`,
+              `• *ETA:* ~${q.etaMinutes} min (${q.distanceKm} km)`,
+              ``,
+              `• *${q.serviceName}:* R ${q.servicePrice.toFixed(2)}`,
+              `• *Travel Fee (R${q.travelBaseFee.toFixed(0)} + ${q.distanceKm}km × R${q.travelRatePerKm.toFixed(0)}):* R ${q.travelFee.toFixed(2)}`,
+              `• *Platform Fee (${q.platformFeePct}%):* R ${q.platformFee.toFixed(2)}`,
+              `• *Estimated Total:* *R ${q.totalAmount.toFixed(2)}*`,
+              ``,
+              `Tap below to confirm & dispatch (4-digit Arrival PIN included):`,
+              `${siteUrl}/house-call`,
+            ].join('\n')
+          );
+          return NextResponse.json({ status: 'hc_location_quoted' }, { status: 200 });
+        }
+
+        await WhatsAppService.sendTextMessage(
+          fromPhone,
+          `😕 No mobile barbers are currently online within range of *${locLabel}*. Tap *Open Menu* to book a chair at our nearest studio!`
+        );
+        await WhatsAppService.sendMainMenu(fromPhone, profile?.full_name || senderName);
+        return NextResponse.json({ status: 'hc_no_barber_in_range' }, { status: 200 });
+      }
     }
 
     // Fallback for media/voice/image/document messages
