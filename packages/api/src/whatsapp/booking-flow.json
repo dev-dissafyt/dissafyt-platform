@@ -1,16 +1,79 @@
 {
-  "version": "7.3",
+  "version": "6.0",
   "data_api_version": "3.0",
   "routing_model": {
-    "APPOINTMENT_SELECTION": []
+    "BOOKING_SCREEN": []
   },
   "screens": [
     {
-      "id": "APPOINTMENT_SELECTION",
-      "title": "Book Haircut",
+      "id": "BOOKING_SCREEN",
+      "title": "Book Your Cut",
       "terminal": true,
       "success": true,
-      "data": {},
+      "data": {
+        "min_date": {
+          "type": "string",
+          "__example__": "2026-12-28"
+        },
+        "max_date": {
+          "type": "string",
+          "__example__": "2027-02-28"
+        },
+        "locations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" }
+            }
+          },
+          "__example__": [
+            { "id": "loc-cpt-flagship", "title": "Dissafyt Studio - Bernie" },
+            { "id": "loc-ace-of-fyt-belmont-park", "title": "Ace of Fyt - Belmont Park" }
+          ]
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" }
+            }
+          },
+          "__example__": [
+            { "id": "svc-1", "title": "Classic Haircut (R120)" },
+            { "id": "svc-2", "title": "Haircut & Beard (R160)" }
+          ]
+        },
+        "time_slots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": { "type": "string" },
+              "title": { "type": "string" }
+            }
+          },
+          "__example__": [
+            { "id": "09:00", "title": "09:00 — Curtis Lee" },
+            { "id": "10:00", "title": "10:00 — Curtis Lee" }
+          ]
+        },
+        "price_summary": {
+          "type": "string",
+          "__example__": "Pick a branch, service & date to see live slots and total."
+        },
+        "slots_enabled": {
+          "type": "boolean",
+          "__example__": true
+        },
+        "error_message": {
+          "type": "string",
+          "__example__": ""
+        }
+      },
       "layout": {
         "type": "SingleColumnLayout",
         "children": [
@@ -19,112 +82,81 @@
             "text": "Dissafyt Barbershop"
           },
           {
-            "type": "TextSubheading",
-            "text": "Select your cut, barber, date and time"
+            "type": "Dropdown",
+            "name": "location",
+            "label": "Studio Branch",
+            "required": true,
+            "data-source": "${data.locations}",
+            "on-select-action": {
+              "name": "data_exchange",
+              "payload": {
+                "action_type": "refresh_booking",
+                "location": "${form.location}",
+                "service": "${form.service}",
+                "appointment_date": "${form.appointment_date}"
+              }
+            }
           },
           {
             "type": "Dropdown",
             "name": "service",
-            "label": "Select Service",
+            "label": "Service (Branch Pricing)",
             "required": true,
-            "data-source": [
-              {
-                "id": "Classic Haircut",
-                "title": "Classic Haircut (R120)"
-              },
-              {
-                "id": "Beard Trim & Shape",
-                "title": "Beard Trim & Shape (R70)"
-              },
-              {
-                "id": "Signature Haircut & Beard",
-                "title": "Haircut & Beard (R160)"
-              },
-              {
-                "id": "Student / Scholar Cut",
-                "title": "Student Cut (R100)"
-              },
-              {
-                "id": "Hot Towel Shave & Treatment",
-                "title": "Hot Towel Shave (R100)"
+            "data-source": "${data.services}",
+            "on-select-action": {
+              "name": "data_exchange",
+              "payload": {
+                "action_type": "refresh_booking",
+                "location": "${form.location}",
+                "service": "${form.service}",
+                "appointment_date": "${form.appointment_date}"
               }
-            ]
-          },
-          {
-            "type": "Dropdown",
-            "name": "barber",
-            "label": "Select Barber",
-            "required": true,
-            "data-source": [
-              {
-                "id": "Curtis Lee",
-                "title": "Curtis Lee (Master Barber)"
-              },
-              {
-                "id": "First Available Barber",
-                "title": "First Available Barber"
-              }
-            ]
+            }
           },
           {
             "type": "DatePicker",
-            "name": "date",
-            "label": "Appointment Date"
+            "name": "appointment_date",
+            "label": "Appointment Date",
+            "min-date": "${data.min_date}",
+            "max-date": "${data.max_date}",
+            "required": true,
+            "on-select-action": {
+              "name": "data_exchange",
+              "payload": {
+                "action_type": "refresh_booking",
+                "location": "${form.location}",
+                "service": "${form.service}",
+                "appointment_date": "${form.appointment_date}"
+              }
+            }
           },
           {
             "type": "Dropdown",
-            "name": "time",
-            "label": "Appointment Time",
+            "name": "time_slot",
+            "label": "Available Time & Barber",
             "required": true,
-            "data-source": [
-              {
-                "id": "09:00",
-                "title": "09:00 AM"
-              },
-              {
-                "id": "10:00",
-                "title": "10:00 AM"
-              },
-              {
-                "id": "11:00",
-                "title": "11:00 AM"
-              },
-              {
-                "id": "12:00",
-                "title": "12:00 PM"
-              },
-              {
-                "id": "13:00",
-                "title": "01:00 PM"
-              },
-              {
-                "id": "14:00",
-                "title": "02:00 PM"
-              },
-              {
-                "id": "15:00",
-                "title": "03:00 PM"
-              },
-              {
-                "id": "16:00",
-                "title": "04:00 PM"
-              },
-              {
-                "id": "17:00",
-                "title": "05:00 PM"
-              }
-            ]
+            "enabled": "${data.slots_enabled}",
+            "data-source": "${data.time_slots}"
+          },
+          {
+            "type": "TextCaption",
+            "text": "${data.price_summary}"
+          },
+          {
+            "type": "TextCaption",
+            "text": "${data.error_message}"
           },
           {
             "type": "Footer",
-            "label": "Confirm & Reserve",
+            "label": "Confirm & PayFast Link",
             "on-click-action": {
-              "name": "complete",
+              "name": "data_exchange",
               "payload": {
+                "action_type": "confirm_booking",
+                "location": "${form.location}",
                 "service": "${form.service}",
-                "barber": "${form.barber}",
-                "date": "${form.date}",
-                "time": "${form.time}"
+                "appointment_date": "${form.appointment_date}",
+                "time_slot": "${form.time_slot}"
               }
             }
           }

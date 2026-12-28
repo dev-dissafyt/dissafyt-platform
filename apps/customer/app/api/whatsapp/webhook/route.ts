@@ -68,6 +68,16 @@ function formatBookingDateTime(iso: string): string {
   });
 }
 
+async function launchBookingExperience(to: string, header = 'Select Studio Branch'): Promise<void> {
+  // Prefer the single-screen WhatsApp Calendar Flow popup; fall back seamlessly to the native list picker
+  if (WHATSAPP_FLOW_ID) {
+    const flowRes = await WhatsAppService.sendBookingFlowMessage(to, WHATSAPP_FLOW_ID);
+    if (flowRes.success) return;
+    console.warn('[WhatsApp Webhook] Booking Flow send failed, falling back to native picker:', flowRes.error);
+  }
+  await sendBranchPicker(to, header);
+}
+
 async function sendBranchPicker(to: string, header = 'Select Studio Branch'): Promise<void> {
   const locations = (await BarbershopService.listLocations()).filter((l) => l.is_active !== false);
 
@@ -529,8 +539,8 @@ export async function POST(request: NextRequest) {
     if (actionId) {
       // --- Main Menu / Legacy Button Aliases ---
       if (actionId === 'menu_book' || actionId === 'btn_book_flow' || actionId === 'btn_book') {
-        await sendBranchPicker(fromPhone);
-        return NextResponse.json({ status: 'branch_picker_sent' }, { status: 200 });
+        await launchBookingExperience(fromPhone);
+        return NextResponse.json({ status: 'booking_launched' }, { status: 200 });
       }
 
       if (actionId === 'menu_bookings' || actionId === 'btn_support') {
@@ -897,25 +907,35 @@ export async function POST(request: NextRequest) {
       }
 
       if (actionId.startsWith('btn_reschedule_')) {
-        await sendBranchPicker(fromPhone, 'Pick New Slot');
+        await launchBookingExperience(fromPhone, 'Pick New Slot');
         return NextResponse.json({ status: 'reschedule_started' }, { status: 200 });
       }
     }
 
     // =========================================================================
-    // CASE 2: Legacy WhatsApp Flow Submission (interactive.nfm_reply)
+    // CASE 2: Completed WhatsApp Flow Submission (interactive.nfm_reply)
     // =========================================================================
     if (messageType === 'interactive' && message.interactive?.type === 'nfm_reply') {
+      let parsed: Record<string, any> = {};
+      try {
+        parsed = JSON.parse(message.interactive.nfm_reply?.response_json || '{}');
+      } catch {
+        parsed = {};
+      }
       await AuditService.recordLog({
         actor_email: `whatsapp:${fromPhone}`,
         actor_role: 'customer',
-        action: 'whatsapp.legacy_nfm_reply',
+        action: 'whatsapp.flow_nfm_completed',
         entity_type: 'whatsapp_conversation',
         entity_id: fromPhone,
-        changes: { raw: message.interactive.nfm_reply?.response_json || '{}' },
+        changes: { parsed },
       }).catch(() => {});
-      await WhatsAppService.sendMainMenu(fromPhone, senderName);
-      return NextResponse.json({ status: 'legacy_nfm_handled' }, { status: 200 });
+
+      // Note: flow-endpoint already sends the booking confirmation + PayFast link for status === 'booked'.
+      if (parsed.status !== 'booked') {
+        await WhatsAppService.sendMainMenu(fromPhone, senderName);
+      }
+      return NextResponse.json({ status: 'nfm_handled' }, { status: 200 });
     }
 
     // =========================================================================
@@ -1023,8 +1043,8 @@ export async function POST(request: NextRequest) {
 
       // Keyword shortcuts
       if (lower.includes('book') || lower.includes('haircut') || lower.includes('fade') || lower.includes('cut')) {
-        await sendBranchPicker(fromPhone);
-        return NextResponse.json({ status: 'branch_picker_sent' }, { status: 200 });
+        await launchBookingExperience(fromPhone);
+        return NextResponse.json({ status: 'booking_launched' }, { status: 200 });
       }
 
       if (lower.includes('account') || lower.includes('sign up') || lower.includes('signup') || lower.includes('register') || lower.includes('login') || lower.includes('verify')) {
@@ -1071,7 +1091,7 @@ export async function POST(request: NextRequest) {
     if (messageType === 'button') {
       const btnText = (message.button?.text || message.button?.payload || '').toLowerCase();
       if (btnText.includes('book')) {
-        await sendBranchPicker(fromPhone);
+        await launchBookingExperience(fromPhone);
         return NextResponse.json({ status: 'template_book_sent' }, { status: 200 });
       }
       if (btnText.includes('talk') || btnText.includes('curtis') || btnText.includes('help') || btnText.includes('support')) {

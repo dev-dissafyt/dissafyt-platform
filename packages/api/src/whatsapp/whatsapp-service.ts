@@ -408,16 +408,15 @@ export class WhatsAppService {
   }
 
   /**
-   * Sends the native WhatsApp Booking Flow [Flow_ID = 4355963527988248].
+   * Sends the live single-screen WhatsApp Booking Calendar Flow (data_api_version 3.0).
    */
   static async sendBookingFlowMessage(
     to: string,
     flowId = WHATSAPP_FLOW_ID,
-    flowCta = 'Book Haircut',
-    screen = 'APPOINTMENT_SELECTION'
+    flowCta = 'Open Booking Calendar'
   ): Promise<WhatsAppSendResult> {
     const formattedTo = this.formatPhoneNumber(to);
-    const flowToken = `bk_${Date.now()}_${formattedTo.slice(-4)}`;
+    const flowToken = `bk_${formattedTo}_${Date.now()}`;
 
     return this.sendGraphPayload({
       messaging_product: 'whatsapp',
@@ -431,7 +430,7 @@ export class WhatsAppService {
           text: 'Ace of Fyt Barbershop',
         },
         body: {
-          text: 'Reserve your haircut with our master barbers at Dissafyt Studio Cape Town. Tap below to select your service, barber, and preferred time slot.',
+          text: 'Tap below to pick your branch, service, calendar date, and live time slot — all on one screen right inside WhatsApp.',
         },
         footer: {
           text: 'Dissafyt Platform • Cape Town',
@@ -443,10 +442,7 @@ export class WhatsAppService {
             flow_token: flowToken,
             flow_id: flowId,
             flow_cta: flowCta,
-            flow_action: 'navigate',
-            flow_action_payload: {
-              screen,
-            },
+            flow_action: 'data_exchange',
           },
         },
       },
