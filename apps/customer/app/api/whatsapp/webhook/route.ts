@@ -633,7 +633,7 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ status: 'service_picker_sent' }, { status: 200 });
       }
 
-      // --- Native Booking Step 2 -> 3 (Service Selected -> Date Picker) ---
+      // --- Native Booking Step 2 -> EXPRESS SLOT PICKER (Next open slots across upcoming days in ONE list!) ---
       if (actionId.startsWith('svc:')) {
         const serviceId = actionId.replace('svc:', '');
         const ctx = session.context || {};
@@ -647,9 +647,9 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ status: 'booking_restarted' }, { status: 200 });
         }
 
-        const dateRows = buildUpcomingOpenDates((branch as any).operating_hours, 7);
+        const upcomingDays = buildUpcomingOpenDates((branch as any).operating_hours, 5);
         await WhatsAppSessionService.updateSession(fromPhone, {
-          state: 'booking_select_date',
+          state: 'booking_select_slot',
           context: {
             ...ctx,
             locationId: branch.id,
@@ -664,9 +664,71 @@ export async function POST(request: NextRequest) {
           },
         });
 
+        // Query the next 5 open days in parallel to show the soonest available slots immediately
+        const dayResults = await Promise.all(
+          upcomingDays.map(async (d) => {
+            const dateStr = d.id.replace('date:', '');
+            const res = await BarbershopService.getAvailableSlots({
+              date: dateStr,
+              serviceId: service.id,
+              locationId: branch.id,
+            });
+            return { dayLabel: d.title.replace(/\s*\(.*\)/, ''), fullLabel: d.title, dateStr, slots: res.slots || [] };
+          })
+        );
+
+        const expressRows: { id: string; title: string; description: string }[] = [];
+        for (const day of dayResults) {
+          for (const sl of day.slots) {
+            if (expressRows.length >= 9) break;
+            const barberName = sl.availableStaff?.[0]?.display_name;
+            expressRows.push({
+              id: `xslot:${day.dateStr}|${sl.time}`,
+              title: `${day.dayLabel} ${sl.time}`.slice(0, 24),
+              description: `${day.dateStr}${barberName ? ` • ${barberName}` : ''}`.slice(0, 72),
+            });
+          }
+          if (expressRows.length >= 9) break;
+        }
+
+        if (expressRows.length === 0) {
+          await WhatsAppService.sendInteractiveList(
+            fromPhone,
+            `📅 *Pick a Day*\n\n• *Studio:* ${branch.name}\n• *Service:* ${service.name} (R ${Number(service.price).toFixed(2)})`,
+            'Pick Day',
+            [{ title: 'Upcoming Open Days', rows: buildUpcomingOpenDates((branch as any).operating_hours, 7) }],
+            'Choose Date'
+          );
+          return NextResponse.json({ status: 'date_picker_sent' }, { status: 200 });
+        }
+
+        // Row #10 lets users jump to any specific upcoming day if they don't want the soonest slots
+        expressRows.push({
+          id: `otherday:${service.id}`,
+          title: '📅 Pick Another Day',
+          description: 'Browse dates further ahead',
+        });
+
         await WhatsAppService.sendInteractiveList(
           fromPhone,
-          `📅 *Step 3 of 4 — Pick a Day*\n\n• *Studio:* ${branch.name}\n• *Service:* ${service.name} (R ${Number(service.price).toFixed(2)})`,
+          `⚡ *Next Open Slots — ${service.name}*\n\n• *Studio:* ${branch.name}\n• *Price:* R ${Number(service.price).toFixed(2)}\n\nTap a time below to confirm instantly:`,
+          'Pick Time',
+          [{ title: 'Soonest Available (SAST)', rows: expressRows }],
+          'Choose Time'
+        );
+        return NextResponse.json({ status: 'express_slots_sent' }, { status: 200 });
+      }
+
+      // --- Optional "Pick Another Day" list ---
+      if (actionId.startsWith('otherday:')) {
+        const ctx = session.context || {};
+        const locations = await BarbershopService.listLocations();
+        const branch = locations.find((l) => l.id === ctx.locationId) || locations[0];
+        const dateRows = buildUpcomingOpenDates((branch as any)?.operating_hours, 10);
+
+        await WhatsAppService.sendInteractiveList(
+          fromPhone,
+          `📅 *Pick Your Preferred Day*\n\n• *Studio:* ${ctx.locationName || branch?.name}\n• *Service:* ${ctx.serviceName || 'Haircut'}`,
           'Pick Day',
           [{ title: 'Upcoming Open Days', rows: dateRows }],
           'Choose Date'
@@ -729,18 +791,27 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ status: 'slot_picker_sent' }, { status: 200 });
       }
 
-      // --- Native Booking Step 4 -> Confirmation Summary ---
-      if (actionId.startsWith('slot:')) {
-        const timeStr = actionId.replace('slot:', '');
+      // --- Native Booking Step 4 -> Confirmation Summary (supports both xslot:YYYY-MM-DD|HH:MM and slot:HH:MM) ---
+      if (actionId.startsWith('xslot:') || actionId.startsWith('slot:')) {
         const ctx = session.context || {};
+        let dateStr = ctx.date;
+        let timeStr = '';
 
-        if (!ctx.serviceId || !ctx.locationId || !ctx.date) {
+        if (actionId.startsWith('xslot:')) {
+          const [dPart, tPart] = actionId.replace('xslot:', '').split('|');
+          dateStr = dPart;
+          timeStr = tPart;
+        } else {
+          timeStr = actionId.replace('slot:', '');
+        }
+
+        if (!ctx.serviceId || !ctx.locationId || !dateStr || !timeStr) {
           await sendBranchPicker(fromPhone, 'Start Booking');
           return NextResponse.json({ status: 'booking_restarted' }, { status: 200 });
         }
 
         const slotResult = await BarbershopService.getAvailableSlots({
-          date: ctx.date,
+          date: dateStr,
           serviceId: ctx.serviceId,
           locationId: ctx.locationId,
         });
@@ -756,8 +827,9 @@ export async function POST(request: NextRequest) {
           state: 'booking_confirm',
           context: {
             ...ctx,
+            date: dateStr,
             time: timeStr,
-            startTimeIso: chosen?.startTime || `${ctx.date}T${timeStr}:00+02:00`,
+            startTimeIso: chosen?.startTime || `${dateStr}T${timeStr}:00+02:00`,
             staffId: barber?.id || null,
             staffName: barber?.display_name || 'Assigned Barber',
             feeAmount,
@@ -773,7 +845,7 @@ export async function POST(request: NextRequest) {
             `• *Studio:* ${ctx.locationName}`,
             `• *Service:* ${ctx.serviceName}`,
             `• *Barber:* ${barber?.display_name || 'Assigned Barber'}`,
-            `• *Date & Time:* ${ctx.date} at ${timeStr} SAST`,
+            `• *Date & Time:* ${dateStr} at ${timeStr} SAST`,
             ``,
             `• *Service Price:* R ${basePrice.toFixed(2)}`,
             `• *Platform Admin Fee (${feePct}%):* R ${feeAmount.toFixed(2)}`,
