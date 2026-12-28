@@ -492,6 +492,7 @@ export interface FounderPass {
   payment_ref?: string | null;
   order_id?: string | null;
   notes?: string | null;
+  pass_type?: 'founder' | 'annual_12' | 'annual_24';
   expires_at: string;
   created_at: string;
   updated_at: string;
@@ -515,6 +516,16 @@ export interface FounderPassCampaignSettings {
   total_spots: number;
   capital_target: number;
   is_active: boolean;
+  annual_hero_enabled?: boolean;
+  annual_tier1_cuts?: number;
+  annual_tier1_price?: number;
+  annual_tier2_cuts?: number;
+  annual_tier2_price?: number;
+  annual_apparel_discount_pct?: number;
+  annual_apparel_discount_items?: number;
+  annual_validity_months?: number;
+  annual_hero_headline?: string;
+  annual_hero_subheadline?: string;
   updated_at: string;
 }
 

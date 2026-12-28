@@ -49,6 +49,21 @@ export async function PATCH(request: NextRequest) {
         total_spots: body.total_spots !== undefined ? Number(body.total_spots) : undefined,
         capital_target: body.capital_target !== undefined ? Number(body.capital_target) : undefined,
         is_active: body.is_active !== undefined ? Boolean(body.is_active) : undefined,
+        annual_hero_enabled: body.annual_hero_enabled !== undefined ? Boolean(body.annual_hero_enabled) : undefined,
+        annual_tier1_cuts: body.annual_tier1_cuts !== undefined ? Number(body.annual_tier1_cuts) : undefined,
+        annual_tier1_price: body.annual_tier1_price !== undefined ? Number(body.annual_tier1_price) : undefined,
+        annual_tier2_cuts: body.annual_tier2_cuts !== undefined ? Number(body.annual_tier2_cuts) : undefined,
+        annual_tier2_price: body.annual_tier2_price !== undefined ? Number(body.annual_tier2_price) : undefined,
+        annual_apparel_discount_pct:
+          body.annual_apparel_discount_pct !== undefined ? Number(body.annual_apparel_discount_pct) : undefined,
+        annual_apparel_discount_items:
+          body.annual_apparel_discount_items !== undefined ? Number(body.annual_apparel_discount_items) : undefined,
+        annual_validity_months:
+          body.annual_validity_months !== undefined ? Number(body.annual_validity_months) : undefined,
+        annual_hero_headline:
+          body.annual_hero_headline !== undefined ? String(body.annual_hero_headline) : undefined,
+        annual_hero_subheadline:
+          body.annual_hero_subheadline !== undefined ? String(body.annual_hero_subheadline) : undefined,
       },
       auth.email
     );

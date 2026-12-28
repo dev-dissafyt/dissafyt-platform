@@ -1,28 +1,31 @@
 import Link from 'next/link';
-import Image from 'next/image';
 import {
-  Scissors,
   ShoppingBag,
   Sparkles,
   ArrowRight,
   ShieldCheck,
-  Flame,
-  Clock,
   Layers,
   Truck,
 } from 'lucide-react';
+import { AnnualCutPassHero } from './components/annual-cut-pass-hero';
 import { FounderPassBanner } from './components/founder-pass-banner';
 import { HaircutServicesSection } from './components/haircut-services-section';
 import { FaqAccordion } from './components/faq-accordion';
-import { AdminBarbershopService, BarbershopService, AdminProductService } from '@dissafyt/api';
+import {
+  AdminBarbershopService,
+  BarbershopService,
+  AdminProductService,
+  FounderPassService,
+} from '@dissafyt/api';
 
 export const dynamic = 'force-dynamic';
 
 export default async function HomePage() {
-  const [locations, allProducts, allServices] = await Promise.all([
+  const [locations, allProducts, allServices, campaignSettings] = await Promise.all([
     BarbershopService.listLocations().catch(() => []),
     AdminProductService.listProducts().catch(() => []),
     AdminBarbershopService.listServices().catch(() => []),
+    FounderPassService.getCampaignSettings().catch(() => null),
   ]);
 
   const flagship = locations.find((l) => l.is_flagship) || locations[0] || {
@@ -39,18 +42,67 @@ export default async function HomePage() {
   const activeProducts = (allProducts || []).filter((p) => p.is_active);
   const displayProducts = activeProducts.slice(0, 3);
 
+  // Pull clean live single-cut services from Supabase
+  const singleCutServices = (allServices || [])
+    .filter((s) => s.is_active && !s.is_subscription && s.plan_code !== 'father-son')
+    .sort((a, b) => Number(a.price) - Number(b.price))
+    .map((s) => ({
+      id: s.id,
+      name: s.name,
+      duration_minutes: s.duration_minutes,
+      price: Number(s.price),
+      description: s.description,
+    }));
+
   // Dynamic Father-Son Combo settings from Supabase services table
   const fatherSonService = allServices.find((s) => s.plan_code === 'father-son');
   const fatherSonBasePrice = fatherSonService ? Number(fatherSonService.price) : 190;
   const extraSonPrice = fatherSonService?.extra_son_price ? Number(fatherSonService.extra_son_price) : 60;
   const maxSons = fatherSonService?.max_sons ? Number(fatherSonService.max_sons) : 3;
 
+  const annualHeroEnabled = campaignSettings?.annual_hero_enabled !== false;
+
   return (
     <div className="space-y-16 sm:space-y-24 pb-24 overflow-x-hidden bg-background text-foreground">
       {/* ============================================================== */}
-      {/* 1. SECTION 1: THE FOUNDER'S PASS BANNER (Milestone Campaign)   */}
+      {/* 1. HERO: CLEAN ANNUAL CUT PASS (12 / 24 Cuts)                  */}
+      {/*    Configurable in Admin -> Founder's Pass                     */}
+      {/*    (/founders-pass remains live for barber buildout campaigns) */}
       {/* ============================================================== */}
-      <FounderPassBanner />
+      {annualHeroEnabled ? (
+        <AnnualCutPassHero
+          headline={campaignSettings?.annual_hero_headline || 'A Year of Fresh Cuts.'}
+          subheadline={
+            campaignSettings?.annual_hero_subheadline ||
+            'Pay once upfront. Skip monthly debit orders. Plus 10% off your first 2 clothing pieces.'
+          }
+          tier1Cuts={campaignSettings?.annual_tier1_cuts ?? 12}
+          tier1Price={campaignSettings?.annual_tier1_price ?? 1000}
+          tier2Cuts={campaignSettings?.annual_tier2_cuts ?? 24}
+          tier2Price={campaignSettings?.annual_tier2_price ?? 2000}
+          apparelDiscountPct={campaignSettings?.annual_apparel_discount_pct ?? 10}
+          apparelDiscountItems={campaignSettings?.annual_apparel_discount_items ?? 2}
+          validityMonths={campaignSettings?.annual_validity_months ?? 12}
+        />
+      ) : (
+        <FounderPassBanner />
+      )}
+
+      {/* ============================================================== */}
+      {/* 2. SIMPLIFIED HAIRCUT MENU (Live DB services, 2 clean CTAs)    */}
+      {/* ============================================================== */}
+      <HaircutServicesSection
+        flagshipLocationName={flagship.name}
+        flagshipAddress={flagship.address}
+        fatherSonBasePrice={fatherSonBasePrice}
+        extraSonPrice={extraSonPrice}
+        maxSons={maxSons}
+        services={singleCutServices}
+      />
+
+      {/* ============================================================== */}
+      {/* 3. STREETWEAR DROP ROOM (Moved below haircuts for focus)       */}
+      {/* ============================================================== */}
       <section id="streetwear-section" className="relative container mx-auto max-w-7xl px-4 sm:px-6 py-6 sm:py-8 flex flex-col justify-between">
         {/* Ambient Orange Glow */}
         <div className="absolute top-1/3 right-1/4 w-[500px] h-[300px] bg-orange-600/10 blur-[130px] rounded-full pointer-events-none" />
@@ -99,7 +151,6 @@ export default async function HomePage() {
                   className="group rounded-2xl border border-zinc-800 hover:border-amber-500/50 bg-zinc-950 p-4 flex flex-col justify-between transition-all duration-300 shadow-xl"
                 >
                   <div>
-                    {/* Garment Image Container */}
                     <Link href={productUrl} className="block relative aspect-[4/5] max-h-[380px] rounded-xl overflow-hidden bg-zinc-900 border border-zinc-800/80 mb-3.5">
                       {garment.images && garment.images.length > 0 ? (
                         // eslint-disable-next-line @next/next/no-img-element
@@ -114,7 +165,6 @@ export default async function HomePage() {
                         </div>
                       )}
 
-                      {/* Drop Badge */}
                       <span className="absolute top-2.5 left-2.5 rounded-full bg-amber-500 text-black px-2 py-0.5 text-[9px] font-mono font-black uppercase tracking-wider flex items-center gap-1 shadow-md">
                         <span className="h-1.5 w-1.5 rounded-full bg-black animate-ping" />
                         PRE-ORDER DROP
@@ -124,7 +174,6 @@ export default async function HomePage() {
                       </span>
                     </Link>
 
-                    {/* Title & Description */}
                     <Link href={productUrl} className="block">
                       <h3 className="font-display text-base font-bold text-white group-hover:text-amber-400 transition-colors line-clamp-1">
                         {garment.name}
@@ -134,7 +183,6 @@ export default async function HomePage() {
                       {garment.description || 'Authentic heavyweight streetwear crafted in Cape Town.'}
                     </p>
 
-                    {/* Live Drop Progress Bar */}
                     <div className="mt-3.5 p-2.5 rounded-xl bg-zinc-900/80 border border-zinc-800 space-y-1.5">
                       <div className="flex justify-between items-center text-[10px] font-mono">
                         <span className="text-amber-400 font-bold">
@@ -157,7 +205,6 @@ export default async function HomePage() {
                     </div>
                   </div>
 
-                  {/* Financial Breakdown & CTA */}
                   <div className="pt-3.5 mt-3.5 border-t border-zinc-900 space-y-2.5">
                     <div className="flex items-baseline justify-between text-xs font-mono">
                       <span className="text-zinc-400">Full Price:</span>
@@ -202,17 +249,6 @@ export default async function HomePage() {
           </div>
         </div>
       </section>
-
-      {/* ============================================================== */}
-      {/* 3. SECTION 3: HAIRCUT SERVICES SECTION (min-h-[85vh], 2 Cols)  */}
-      {/* ============================================================== */}
-      <HaircutServicesSection
-        flagshipLocationName={flagship.name}
-        flagshipAddress={flagship.address}
-        fatherSonBasePrice={fatherSonBasePrice}
-        extraSonPrice={extraSonPrice}
-        maxSons={maxSons}
-      />
 
       {/* ============================================================== */}
       {/* 4. CAPE TOWN FLAGSHIP LOCATION & OPERATING HOURS               */}

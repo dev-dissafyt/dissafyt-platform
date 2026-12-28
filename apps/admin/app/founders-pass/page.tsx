@@ -84,12 +84,27 @@ export default function AdminFoundersPassPage() {
     updated_at: '',
   });
 
-  // Editable Form State
+  // Editable Form State (Founder's Pass)
   const [pricePerPass, setPricePerPass] = useState('1200');
   const [totalCuts, setTotalCuts] = useState('12');
   const [totalSpots, setTotalSpots] = useState('50');
   const [capitalTarget, setCapitalTarget] = useState('60000');
   const [isActive, setIsActive] = useState(true);
+
+  // Editable Form State (Homepage Annual Cut Pass Hero)
+  const [annualHeroEnabled, setAnnualHeroEnabled] = useState(true);
+  const [annualHeadline, setAnnualHeadline] = useState('A Year of Fresh Cuts.');
+  const [annualSubheadline, setAnnualSubheadline] = useState(
+    'Pay once upfront. Skip monthly debit orders. Plus 10% off your first 2 clothing pieces.'
+  );
+  const [annualTier1Cuts, setAnnualTier1Cuts] = useState('12');
+  const [annualTier1Price, setAnnualTier1Price] = useState('1000');
+  const [annualTier2Cuts, setAnnualTier2Cuts] = useState('24');
+  const [annualTier2Price, setAnnualTier2Price] = useState('2000');
+  const [annualDiscountPct, setAnnualDiscountPct] = useState('10');
+  const [annualDiscountItems, setAnnualDiscountItems] = useState('2');
+  const [annualValidityMonths, setAnnualValidityMonths] = useState('12');
+  const [savingAnnual, setSavingAnnual] = useState(false);
 
   // Live Stats & Ledger
   const [stats, setStats] = useState<BuildoutStats | null>(null);
@@ -125,6 +140,19 @@ export default function AdminFoundersPassPage() {
         setTotalSpots(String(data.settings.total_spots));
         setCapitalTarget(String(data.settings.capital_target));
         setIsActive(Boolean(data.settings.is_active));
+        setAnnualHeroEnabled(data.settings.annual_hero_enabled !== false);
+        setAnnualHeadline(data.settings.annual_hero_headline || 'A Year of Fresh Cuts.');
+        setAnnualSubheadline(
+          data.settings.annual_hero_subheadline ||
+            'Pay once upfront. Skip monthly debit orders. Plus 10% off your first 2 clothing pieces.'
+        );
+        setAnnualTier1Cuts(String(data.settings.annual_tier1_cuts ?? 12));
+        setAnnualTier1Price(String(data.settings.annual_tier1_price ?? 1000));
+        setAnnualTier2Cuts(String(data.settings.annual_tier2_cuts ?? 24));
+        setAnnualTier2Price(String(data.settings.annual_tier2_price ?? 2000));
+        setAnnualDiscountPct(String(data.settings.annual_apparel_discount_pct ?? 10));
+        setAnnualDiscountItems(String(data.settings.annual_apparel_discount_items ?? 2));
+        setAnnualValidityMonths(String(data.settings.annual_validity_months ?? 12));
       }
       if (data.stats) {
         setStats(data.stats);
@@ -192,6 +220,43 @@ export default function AdminFoundersPassPage() {
       setMessage({ text: err.message || 'Failed to update campaign parameters', type: 'error' });
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleSaveAnnualSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setSavingAnnual(true);
+    setMessage(null);
+
+    try {
+      const res = await adminFetch('/api/founders-pass', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          annual_hero_enabled: annualHeroEnabled,
+          annual_hero_headline: annualHeadline.trim(),
+          annual_hero_subheadline: annualSubheadline.trim(),
+          annual_tier1_cuts: parseInt(annualTier1Cuts, 10) || 12,
+          annual_tier1_price: parseFloat(annualTier1Price) || 1000,
+          annual_tier2_cuts: parseInt(annualTier2Cuts, 10) || 24,
+          annual_tier2_price: parseFloat(annualTier2Price) || 2000,
+          annual_apparel_discount_pct: parseInt(annualDiscountPct, 10) || 0,
+          annual_apparel_discount_items: parseInt(annualDiscountItems, 10) || 0,
+          annual_validity_months: parseInt(annualValidityMonths, 10) || 12,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || 'Failed to update Annual Cut Pass settings');
+      }
+
+      setSettings(data.settings);
+      setMessage({ text: 'Annual Cut Pass homepage settings saved!', type: 'success' });
+    } catch (err: any) {
+      setMessage({ text: err.message || 'Failed to save Annual Cut Pass settings', type: 'error' });
+    } finally {
+      setSavingAnnual(false);
     }
   }
 
@@ -517,6 +582,174 @@ export default function AdminFoundersPassPage() {
               >
                 <Save className="w-4 h-4 mr-2" />
                 {saving ? 'Saving Changes...' : 'Save Campaign Parameters'}
+              </Button>
+            </div>
+          </form>
+        </CardContent>
+      </Card>
+
+      {/* Annual Cut Pass (Homepage Hero) Settings */}
+      <Card className="bg-stone-900/40 border-stone-800 shadow-xl">
+        <CardHeader className="border-b border-stone-800/80 pb-4">
+          <div className="flex items-center space-x-2">
+            <Scissors className="w-5 h-5 text-emerald-400" />
+            <CardTitle className="text-lg font-bold text-white uppercase tracking-tight">
+              Annual Cut Pass (Homepage Hero)
+            </CardTitle>
+          </div>
+          <CardDescription className="text-xs text-stone-400">
+            Controls the simplified homepage hero tiers &amp; PayFast checkout amounts. Turning this off switches the homepage back to the Founder&apos;s Pass banner. The standalone /founders-pass page always remains live.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="p-6">
+          <form onSubmit={handleSaveAnnualSettings} className="space-y-6">
+            <div className="flex items-center space-x-3 p-3 rounded-xl bg-stone-950 border border-stone-800">
+              <input
+                id="annualHeroEnabled"
+                type="checkbox"
+                checked={annualHeroEnabled}
+                onChange={(e) => setAnnualHeroEnabled(e.target.checked)}
+                className="rounded border-stone-700 text-amber-500 focus:ring-amber-500 bg-stone-900"
+              />
+              <label htmlFor="annualHeroEnabled" className="text-xs font-mono text-stone-200 cursor-pointer">
+                Show Annual Cut Pass Hero on dissafyt.com homepage (recommended)
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <Label htmlFor="annualHeadline" className="text-xs font-mono uppercase text-stone-300">
+                  Hero Headline
+                </Label>
+                <Input
+                  id="annualHeadline"
+                  value={annualHeadline}
+                  onChange={(e) => setAnnualHeadline(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="annualSubheadline" className="text-xs font-mono uppercase text-stone-300">
+                  Hero Subheadline
+                </Label>
+                <Input
+                  id="annualSubheadline"
+                  value={annualSubheadline}
+                  onChange={(e) => setAnnualSubheadline(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="space-y-2">
+                <Label htmlFor="annualTier1Cuts" className="text-xs font-mono uppercase text-stone-300">
+                  Tier 1 Cuts
+                </Label>
+                <Input
+                  id="annualTier1Cuts"
+                  type="number"
+                  min="1"
+                  value={annualTier1Cuts}
+                  onChange={(e) => setAnnualTier1Cuts(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white font-mono"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="annualTier1Price" className="text-xs font-mono uppercase text-stone-300">
+                  Tier 1 Price (R)
+                </Label>
+                <Input
+                  id="annualTier1Price"
+                  type="number"
+                  min="100"
+                  step="10"
+                  value={annualTier1Price}
+                  onChange={(e) => setAnnualTier1Price(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white font-mono"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="annualTier2Cuts" className="text-xs font-mono uppercase text-stone-300">
+                  Tier 2 Cuts
+                </Label>
+                <Input
+                  id="annualTier2Cuts"
+                  type="number"
+                  min="1"
+                  value={annualTier2Cuts}
+                  onChange={(e) => setAnnualTier2Cuts(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white font-mono"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="annualTier2Price" className="text-xs font-mono uppercase text-stone-300">
+                  Tier 2 Price (R)
+                </Label>
+                <Input
+                  id="annualTier2Price"
+                  type="number"
+                  min="100"
+                  step="10"
+                  value={annualTier2Price}
+                  onChange={(e) => setAnnualTier2Price(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="space-y-2">
+                <Label htmlFor="annualDiscountPct" className="text-xs font-mono uppercase text-stone-300">
+                  Clothing Discount (%)
+                </Label>
+                <Input
+                  id="annualDiscountPct"
+                  type="number"
+                  min="0"
+                  max="100"
+                  value={annualDiscountPct}
+                  onChange={(e) => setAnnualDiscountPct(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white font-mono"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="annualDiscountItems" className="text-xs font-mono uppercase text-stone-300">
+                  Discounted Pieces Cap
+                </Label>
+                <Input
+                  id="annualDiscountItems"
+                  type="number"
+                  min="0"
+                  value={annualDiscountItems}
+                  onChange={(e) => setAnnualDiscountItems(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white font-mono"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="annualValidityMonths" className="text-xs font-mono uppercase text-stone-300">
+                  Validity (Months)
+                </Label>
+                <Input
+                  id="annualValidityMonths"
+                  type="number"
+                  min="1"
+                  max="36"
+                  value={annualValidityMonths}
+                  onChange={(e) => setAnnualValidityMonths(e.target.value)}
+                  className="bg-stone-950 border-stone-800 text-white font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <Button
+                type="submit"
+                disabled={savingAnnual}
+                className="bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold px-6"
+              >
+                <Save className="w-4 h-4 mr-2" />
+                {savingAnnual ? 'Saving...' : 'Save Annual Cut Pass Settings'}
               </Button>
             </div>
           </form>

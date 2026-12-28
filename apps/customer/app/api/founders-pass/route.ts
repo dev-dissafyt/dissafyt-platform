@@ -13,10 +13,14 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
  */
 export async function GET() {
   try {
-    const stats = await FounderPassService.getBuildoutStats();
+    const [stats, settings] = await Promise.all([
+      FounderPassService.getBuildoutStats(),
+      FounderPassService.getCampaignSettings(),
+    ]);
     return NextResponse.json({
       success: true,
       stats,
+      settings,
     });
   } catch (err: any) {
     console.error('Error fetching founder pass stats:', err);
@@ -42,6 +46,8 @@ export async function POST(request: NextRequest) {
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
     const phone = typeof body.phone === 'string' ? body.phone.trim() : '';
     const pledgeType = body.pledgeType === 'pay_now' ? 'pay_now' : 'pledge_waitlist';
+    const passType: 'founder' | 'annual_12' | 'annual_24' =
+      body.passType === 'annual_12' || body.passType === 'annual_24' ? body.passType : 'founder';
     const notes = typeof body.notes === 'string' ? body.notes.trim() : '';
 
     if (!email || !EMAIL_REGEX.test(email)) {
@@ -65,6 +71,7 @@ export async function POST(request: NextRequest) {
       name,
       email,
       phone,
+      passType,
       paymentMethod: pledgeType === 'pay_now' ? 'payfast' : 'pledge_waitlist',
       isPaid: false,
       notes,
@@ -97,6 +104,25 @@ export async function POST(request: NextRequest) {
       const siteUrl = getCanonicalSiteUrl();
       const campaign = await FounderPassService.getCampaignSettings();
 
+      const tierPrice =
+        passType === 'annual_12'
+          ? campaign.annual_tier1_price ?? 1000
+          : passType === 'annual_24'
+          ? campaign.annual_tier2_price ?? 2000
+          : campaign.price_per_pass;
+      const tierCuts =
+        passType === 'annual_12'
+          ? campaign.annual_tier1_cuts ?? 12
+          : passType === 'annual_24'
+          ? campaign.annual_tier2_cuts ?? 24
+          : campaign.total_cuts;
+      const passLabel =
+        passType === 'founder' ? 'Founder Pass' : 'Annual Cut Pass';
+      const discountNote =
+        passType === 'founder'
+          ? `Prepaid ${tierCuts} Master Cuts Entitlement to fund 1 Norwalk Way Barbershop Buildout`
+          : `Prepaid ${tierCuts} Cuts (${campaign.annual_validity_months ?? 12} mo validity) + ${campaign.annual_apparel_discount_pct ?? 10}% off first ${campaign.annual_apparel_discount_items ?? 2} clothing pieces`;
+
       const merchantId = process.env.PAYFAST_MERCHANT_ID || '10000100';
       const merchantKey = process.env.PAYFAST_MERCHANT_KEY || '46f0cd694581a';
 
@@ -115,9 +141,9 @@ export async function POST(request: NextRequest) {
         email_address: email,
         cell_number: phone,
         m_payment_id: `founder-${pass.id}`,
-        amount: campaign.price_per_pass.toFixed(2),
-        item_name: `Dissafyt Founder Pass #${pass.pass_number} (${campaign.total_cuts} Cuts / Year)`,
-        item_description: `Prepaid ${campaign.total_cuts} Master Cuts Entitlement to fund 1 Norwalk Way Barbershop Buildout`,
+        amount: Number(tierPrice).toFixed(2),
+        item_name: `Dissafyt ${passLabel} #${pass.pass_number} (${tierCuts} Cuts / Year)`,
+        item_description: discountNote,
         custom_str1: pass.id,
         custom_str2: pass.user_id || email,
         custom_str3: 'founder_pass',

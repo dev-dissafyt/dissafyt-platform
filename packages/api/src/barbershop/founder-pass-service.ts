@@ -10,6 +10,16 @@ export const DEFAULT_CAMPAIGN_SETTINGS: FounderPassCampaignSettings = {
   total_spots: 50,
   capital_target: 60000,
   is_active: true,
+  annual_hero_enabled: true,
+  annual_tier1_cuts: 12,
+  annual_tier1_price: 1000,
+  annual_tier2_cuts: 24,
+  annual_tier2_price: 2000,
+  annual_apparel_discount_pct: 10,
+  annual_apparel_discount_items: 2,
+  annual_validity_months: 12,
+  annual_hero_headline: 'A Year of Fresh Cuts.',
+  annual_hero_subheadline: 'Pay once upfront. Skip monthly debit orders. Plus 10% off your first 2 clothing pieces.',
   updated_at: new Date().toISOString(),
 };
 
@@ -28,6 +38,7 @@ export interface CreatePassInput {
   name: string;
   email: string;
   phone: string;
+  passType?: 'founder' | 'annual_12' | 'annual_24';
   paymentMethod?: 'payfast' | 'pos_card' | 'pos_cash' | 'manual_grant' | 'pledge_waitlist';
   paymentRef?: string;
   isPaid?: boolean;
@@ -70,6 +81,22 @@ export class FounderPassService {
         total_spots: Number(data.total_spots) || 50,
         capital_target: Number(data.capital_target) || 60000,
         is_active: Boolean(data.is_active),
+        annual_hero_enabled: data.annual_hero_enabled !== false,
+        annual_tier1_cuts: Number(data.annual_tier1_cuts) || 12,
+        annual_tier1_price: Number(data.annual_tier1_price) || 1000,
+        annual_tier2_cuts: Number(data.annual_tier2_cuts) || 24,
+        annual_tier2_price: Number(data.annual_tier2_price) || 2000,
+        annual_apparel_discount_pct:
+          data.annual_apparel_discount_pct !== undefined && data.annual_apparel_discount_pct !== null
+            ? Number(data.annual_apparel_discount_pct)
+            : 10,
+        annual_apparel_discount_items:
+          data.annual_apparel_discount_items !== undefined && data.annual_apparel_discount_items !== null
+            ? Number(data.annual_apparel_discount_items)
+            : 2,
+        annual_validity_months: Number(data.annual_validity_months) || 12,
+        annual_hero_headline: data.annual_hero_headline || DEFAULT_CAMPAIGN_SETTINGS.annual_hero_headline,
+        annual_hero_subheadline: data.annual_hero_subheadline || DEFAULT_CAMPAIGN_SETTINGS.annual_hero_subheadline,
         updated_at: data.updated_at || new Date().toISOString(),
       };
     } catch (err) {
@@ -88,6 +115,16 @@ export class FounderPassService {
       total_spots: number;
       capital_target: number;
       is_active: boolean;
+      annual_hero_enabled: boolean;
+      annual_tier1_cuts: number;
+      annual_tier1_price: number;
+      annual_tier2_cuts: number;
+      annual_tier2_price: number;
+      annual_apparel_discount_pct: number;
+      annual_apparel_discount_items: number;
+      annual_validity_months: number;
+      annual_hero_headline: string;
+      annual_hero_subheadline: string;
     }>,
     actorEmail: string = 'admin@dissafyt.com'
   ): Promise<FounderPassCampaignSettings> {
@@ -101,6 +138,34 @@ export class FounderPassService {
       total_spots: changes.total_spots !== undefined ? Number(changes.total_spots) : current.total_spots,
       capital_target: changes.capital_target !== undefined ? Number(changes.capital_target) : current.capital_target,
       is_active: changes.is_active !== undefined ? Boolean(changes.is_active) : current.is_active,
+      annual_hero_enabled:
+        changes.annual_hero_enabled !== undefined ? Boolean(changes.annual_hero_enabled) : (current.annual_hero_enabled ?? true),
+      annual_tier1_cuts:
+        changes.annual_tier1_cuts !== undefined ? Number(changes.annual_tier1_cuts) : (current.annual_tier1_cuts ?? 12),
+      annual_tier1_price:
+        changes.annual_tier1_price !== undefined ? Number(changes.annual_tier1_price) : (current.annual_tier1_price ?? 1000),
+      annual_tier2_cuts:
+        changes.annual_tier2_cuts !== undefined ? Number(changes.annual_tier2_cuts) : (current.annual_tier2_cuts ?? 24),
+      annual_tier2_price:
+        changes.annual_tier2_price !== undefined ? Number(changes.annual_tier2_price) : (current.annual_tier2_price ?? 2000),
+      annual_apparel_discount_pct:
+        changes.annual_apparel_discount_pct !== undefined
+          ? Number(changes.annual_apparel_discount_pct)
+          : (current.annual_apparel_discount_pct ?? 10),
+      annual_apparel_discount_items:
+        changes.annual_apparel_discount_items !== undefined
+          ? Number(changes.annual_apparel_discount_items)
+          : (current.annual_apparel_discount_items ?? 2),
+      annual_validity_months:
+        changes.annual_validity_months !== undefined
+          ? Number(changes.annual_validity_months)
+          : (current.annual_validity_months ?? 12),
+      annual_hero_headline:
+        changes.annual_hero_headline !== undefined ? changes.annual_hero_headline.trim() : (current.annual_hero_headline ?? 'A Year of Fresh Cuts.'),
+      annual_hero_subheadline:
+        changes.annual_hero_subheadline !== undefined
+          ? changes.annual_hero_subheadline.trim()
+          : (current.annual_hero_subheadline ?? 'Pay once upfront. Skip monthly debit orders. Plus 10% off your first 2 clothing pieces.'),
       updated_at: new Date().toISOString(),
     };
 
@@ -120,7 +185,7 @@ export class FounderPassService {
       action: 'founder_pass_campaign.updated',
       entity_type: 'founder_pass_campaign',
       entity_id: 'default',
-      entity_name: "Founder's Pass Campaign Parameters",
+      entity_name: "Founder's Pass & Annual Cut Pass Settings",
       changes: {
         before: current,
         after: updated,
@@ -134,6 +199,16 @@ export class FounderPassService {
       total_spots: Number(data.total_spots),
       capital_target: Number(data.capital_target),
       is_active: Boolean(data.is_active),
+      annual_hero_enabled: data.annual_hero_enabled !== false,
+      annual_tier1_cuts: Number(data.annual_tier1_cuts) || 12,
+      annual_tier1_price: Number(data.annual_tier1_price) || 1000,
+      annual_tier2_cuts: Number(data.annual_tier2_cuts) || 24,
+      annual_tier2_price: Number(data.annual_tier2_price) || 2000,
+      annual_apparel_discount_pct: Number(data.annual_apparel_discount_pct ?? 10),
+      annual_apparel_discount_items: Number(data.annual_apparel_discount_items ?? 2),
+      annual_validity_months: Number(data.annual_validity_months) || 12,
+      annual_hero_headline: data.annual_hero_headline || DEFAULT_CAMPAIGN_SETTINGS.annual_hero_headline,
+      annual_hero_subheadline: data.annual_hero_subheadline || DEFAULT_CAMPAIGN_SETTINGS.annual_hero_subheadline,
       updated_at: data.updated_at,
     };
   }
@@ -225,8 +300,23 @@ export class FounderPassService {
 
     try {
       const settings = await this.getCampaignSettings();
-      const totalCuts = settings.total_cuts;
-      const pricePerPass = settings.price_per_pass;
+      const passType = input.passType || 'founder';
+      let totalCuts = settings.total_cuts;
+      let pricePerPass = settings.price_per_pass;
+      let passPrefix = 'FP';
+
+      if (passType === 'annual_12') {
+        totalCuts = settings.annual_tier1_cuts ?? 12;
+        pricePerPass = settings.annual_tier1_price ?? 1000;
+        passPrefix = 'AP12';
+      } else if (passType === 'annual_24') {
+        totalCuts = settings.annual_tier2_cuts ?? 24;
+        pricePerPass = settings.annual_tier2_price ?? 2000;
+        passPrefix = 'AP24';
+      }
+
+      const validityMonths = settings.annual_validity_months ?? 12;
+      const expiresAtIso = new Date(Date.now() + validityMonths * 30.44 * 86400000).toISOString();
 
       // 1. Check for existing active profile
       const { data: profile } = await admin
@@ -243,7 +333,7 @@ export class FounderPassService {
         .select('*', { count: 'exact', head: true });
 
       const nextNum = (count || 0) + this.BASE_PLEDGED_BACKERS + 1;
-      const passNumber = `FP-${String(nextNum).padStart(4, '0')}`;
+      const passNumber = `${passPrefix}-${String(nextNum).padStart(4, '0')}`;
 
       const status = input.isPaid ? 'active' : 'pending_payment';
 
@@ -260,9 +350,11 @@ export class FounderPassService {
           cuts_used: 0,
           amount_paid: input.isPaid ? pricePerPass : 0.0,
           status,
+          pass_type: passType,
           payment_method: input.paymentMethod || 'payfast',
           payment_ref: input.paymentRef || null,
           notes: input.notes || null,
+          expires_at: expiresAtIso,
         })
         .select()
         .single();
