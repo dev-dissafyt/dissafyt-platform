@@ -100,7 +100,7 @@
           {
             "type": "Dropdown",
             "name": "service",
-            "label": "Service (Branch Pricing)",
+            "label": "Select Service",
             "required": true,
             "data-source": "${data.services}",
             "on-select-action": {
@@ -133,7 +133,7 @@
           {
             "type": "Dropdown",
             "name": "time_slot",
-            "label": "Available Time & Barber",
+            "label": "Time & Barber",
             "required": true,
             "enabled": "${data.slots_enabled}",
             "data-source": "${data.time_slots}"
