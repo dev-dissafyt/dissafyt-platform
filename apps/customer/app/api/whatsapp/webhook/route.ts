@@ -8,6 +8,7 @@ import {
   WHATSAPP_FLOW_ID,
   BarbershopService,
   HouseCallService,
+  OmnichannelOrchestrator,
   AuditService,
   GUEST_USER_ID,
   FlowCrypto,
@@ -1173,7 +1174,37 @@ export async function POST(request: NextRequest) {
         return NextResponse.json({ status: 'account_linked_verified' }, { status: 200 });
       }
 
-      // Keyword shortcuts
+      // Primary path: route freeform WhatsApp conversation through the Omnichannel Orchestrator (Groq / OpenAI-compatible)
+      if (process.env.LLM_API_KEY || process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY) {
+        const orchRes = await OmnichannelOrchestrator.handle({
+          tenantId: 'dissafyt',
+          channel: 'whatsapp',
+          fromAddress: fromPhone,
+          senderName: profile?.full_name || senderName,
+          text: rawText,
+        });
+
+        if (orchRes.handled && orchRes.replyText) {
+          await WhatsAppService.sendTextMessage(fromPhone, orchRes.replyText);
+          return NextResponse.json(
+            { status: 'orchestrator_replied', agent: orchRes.agent, escalated: Boolean(orchRes.escalated) },
+            { status: 200 }
+          );
+        }
+
+        if (orchRes.reason === 'human_handover') {
+          await alertCurtis(
+            fromPhone,
+            senderName,
+            `💬 *ACTIVE HANDOVER MESSAGE*\n\n*From:* ${senderName} (+${fromPhone})\n*Message:* "${rawText}"\n\nReply: https://wa.me/${fromPhone}`
+          );
+          return NextResponse.json({ status: 'human_handover_forwarded' }, { status: 200 });
+        }
+
+        console.warn('[WhatsApp Webhook] Orchestrator fell back to deterministic routing:', orchRes.reason, orchRes.error);
+      }
+
+      // Deterministic fallback keyword shortcuts (zero-token / offline resilience)
       if (lower.includes('book') || lower.includes('haircut') || lower.includes('fade') || lower.includes('cut')) {
         await launchBookingExperience(fromPhone);
         return NextResponse.json({ status: 'booking_launched' }, { status: 200 });
