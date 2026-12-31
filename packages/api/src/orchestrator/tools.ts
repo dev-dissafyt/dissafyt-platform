@@ -28,7 +28,7 @@ const BOOKING_TOOLS: ChatToolSchema[] = [
       parameters: {
         type: 'object',
         properties: {
-          location_id: { type: 'string', description: 'Optional location ID to view that branch pricing.' },
+          location_id: { type: ['string', 'null'], description: 'Optional location ID to view that branch pricing. Omit or pass null for default branch.' },
         },
       },
     },
@@ -60,7 +60,7 @@ const BOOKING_TOOLS: ChatToolSchema[] = [
           location_id: { type: 'string' },
           service_id: { type: 'string' },
           start_time: { type: 'string', description: 'ISO 8601 timestamp from get_available_slots' },
-          staff_id: { type: 'string', description: 'Optional staff ID from get_available_slots' },
+          staff_id: { type: ['string', 'null'], description: 'Optional staff ID from get_available_slots. Omit or pass null for any available barber.' },
         },
         required: ['location_id', 'service_id', 'start_time'],
       },
@@ -113,7 +113,7 @@ const COMMERCE_TOOLS: ChatToolSchema[] = [
         properties: {
           amount: { type: 'number' },
           item_name: { type: 'string' },
-          booking_id: { type: 'string' },
+          booking_id: { type: ['string', 'null'], description: 'Existing booking UUID.' },
         },
         required: ['amount', 'item_name'],
       },
