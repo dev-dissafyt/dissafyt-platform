@@ -84,15 +84,17 @@ const BOOKING_TOOLS: ChatToolSchema[] = [
   },
 ];
 
-const COMMERCE_TOOLS: ChatToolSchema[] = [
-  {
-    type: 'function',
-    function: {
-      name: 'get_annual_pass_info',
-      description: 'Gets live Annual Cut Pass 12/24 pricing, clothing discount perk, and the caller remaining discounted pieces if linked.',
-      parameters: { type: 'object', properties: {} },
-    },
+const ANNUAL_PASS_INFO_TOOL: ChatToolSchema = {
+  type: 'function',
+  function: {
+    name: 'get_annual_pass_info',
+    description: 'Gets live Annual Cut Pass 12/24 pricing, exact inclusions/exclusions, clothing discount perk, official purchase URL, and the caller remaining discounted pieces if linked.',
+    parameters: { type: 'object', properties: {} },
   },
+};
+
+const COMMERCE_TOOLS: ChatToolSchema[] = [
+  ANNUAL_PASS_INFO_TOOL,
   {
     type: 'function',
     function: {
@@ -105,7 +107,7 @@ const COMMERCE_TOOLS: ChatToolSchema[] = [
     type: 'function',
     function: {
       name: 'create_payfast_link',
-      description: 'Generates a secure PayFast Pay-Me link for a booking or custom ZAR amount.',
+      description: 'Generates a secure PayFast Pay-Me link ONLY for an existing booking_id or order_id. Never use for Annual Cut Pass or new streetwear purchases without an ID.',
       parameters: {
         type: 'object',
         properties: {
@@ -158,6 +160,7 @@ const ACCOUNT_TOOLS: ChatToolSchema[] = [
 ];
 
 const SUPPORT_TOOLS: ChatToolSchema[] = [
+  ANNUAL_PASS_INFO_TOOL,
   {
     type: 'function',
     function: {
@@ -311,14 +314,32 @@ export async function executeTool(
             email: ctx.profile.email,
           })
         : null;
+      const tier1Cuts = settings.annual_tier1_cuts ?? 12;
+      const tier1Price = settings.annual_tier1_price ?? 1000;
+      const tier2Cuts = settings.annual_tier2_cuts ?? 24;
+      const tier2Price = settings.annual_tier2_price ?? 2000;
+      const discPct = settings.annual_apparel_discount_pct ?? 10;
+      const discItems = settings.annual_apparel_discount_items ?? 2;
+      const validityMonths = settings.annual_validity_months ?? 12;
       return {
         ok: true,
         data: {
-          tier1: { cuts: settings.annual_tier1_cuts ?? 12, price: settings.annual_tier1_price ?? 1000 },
-          tier2: { cuts: settings.annual_tier2_cuts ?? 24, price: settings.annual_tier2_price ?? 2000 },
-          apparel_discount_pct: settings.annual_apparel_discount_pct ?? 10,
-          apparel_discount_items: settings.annual_apparel_discount_items ?? 2,
-          validity_months: settings.annual_validity_months ?? 12,
+          tier1: { cuts: tier1Cuts, price_zar: tier1Price },
+          tier2: { cuts: tier2Cuts, price_zar: tier2Price },
+          apparel_discount_pct: discPct,
+          apparel_discount_items: discItems,
+          validity_months: validityMonths,
+          billing: 'once-off upfront',
+          included: [
+            `Set bundle of ${tier1Cuts} or ${tier2Cuts} studio haircuts valid for ${validityMonths} months`,
+            `${discPct}% off your first ${discItems} streetwear pieces while the pass is active`,
+          ],
+          not_included: [
+            'No custom-mix cut bundles',
+            'Not redeemable as streetwear store credit or cash',
+            'Does not waive mobile house-call travel fees',
+          ],
+          how_to_buy: `Share the official page link (${getCanonicalSiteUrl()}) so checkout creates the pass properly. Do NOT call create_payfast_link for an Annual Cut Pass.`,
           url: getCanonicalSiteUrl(),
           caller_perk: perk,
         },
@@ -340,10 +361,21 @@ export async function executeTool(
     }
 
     if (name === 'create_payfast_link') {
+      const itemLabel = String(rawArgs.item_name || 'Dissafyt Payment');
+      const hasBookingId = Boolean(rawArgs.booking_id);
+      if (!hasBookingId && /(pass|annual|founder|hoodie|shirt|garment|streetwear|order|drop)/i.test(itemLabel)) {
+        return {
+          ok: false,
+          data: {
+            error: 'Refused: do not generate a bare PayFast link for passes or apparel without an existing booking_id or order_id. Direct the customer to the official checkout page instead.',
+            purchase_url: getCanonicalSiteUrl(),
+          },
+        };
+      }
       const payUrl = WhatsAppService.generatePayMeLink({
         bookingId: rawArgs.booking_id,
         amount: Number(rawArgs.amount),
-        itemName: String(rawArgs.item_name || 'Dissafyt Payment'),
+        itemName: itemLabel,
         customerName: ctx.profile?.full_name || ctx.senderName,
         customerPhone: ctx.channel === 'whatsapp' || ctx.channel === 'voice' ? ctx.fromAddress : undefined,
       });
