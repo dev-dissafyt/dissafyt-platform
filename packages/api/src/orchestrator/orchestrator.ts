@@ -171,6 +171,7 @@ export class OmnichannelOrchestrator {
           updated_at: nowIso,
           ...(profile?.id && !existingConv.profile_id ? { profile_id: profile.id } : {}),
           ...(envelope.threadRef ? { external_thread_ref: envelope.threadRef } : {}),
+          ...(envelope.entryContext ? { entry_context: envelope.entryContext } : {}),
         })
         .eq('id', existingConv.id);
     } else {
@@ -184,6 +185,7 @@ export class OmnichannelOrchestrator {
           external_thread_ref: envelope.threadRef || null,
           status: 'ai_active',
           active_agent: 'support',
+          entry_context: envelope.entryContext || null,
           last_message_at: nowIso,
         })
         .select('*')
@@ -205,6 +207,7 @@ export class OmnichannelOrchestrator {
       metadata: {
         ...(envelope.metadata || {}),
         ...(envelope.subject ? { subject: envelope.subject } : {}),
+        ...(envelope.entryContext ? { entry_context: envelope.entryContext } : {}),
       },
     });
 
@@ -237,16 +240,22 @@ export class OmnichannelOrchestrator {
         content: r.body,
       }));
 
+    const activeEntryCtx = envelope.entryContext || conversation.entry_context || null;
+    const entryContextPrompt = activeEntryCtx && (activeEntryCtx.headline || activeEntryCtx.body || activeEntryCtx.source_type)
+      ? `REPLY CONTEXT (${activeEntryCtx.source_type || 'ad'}): Headline="${activeEntryCtx.headline || ''}" Body="${activeEntryCtx.body || ''}" SourceID="${activeEntryCtx.source_id || ''}". Only use details explicitly present here or returned by tools.`
+      : '';
+
     const todaySast = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const systemPrompt = [
       tenant.system_persona,
       channelFormattingRules(envelope.channel),
       `Current Specialist Role: ${agent.toUpperCase()} AGENT.`,
       `Today (SAST): ${todaySast}.`,
+      entryContextPrompt,
       profile
         ? `Caller Profile: ${profile.full_name || 'Member'} | Email verified: ${Boolean(profile.email_verified_at)} | Phone verified: ${Boolean(profile.phone_verified_at)}.`
         : `Caller Profile: Guest (${envelope.senderName || fromAddress}, not linked yet).`,
-    ].join('\n');
+    ].filter(Boolean).join('\n');
 
     const messages: ChatMessage[] = [
       { role: 'system', content: systemPrompt },
@@ -302,11 +311,15 @@ export class OmnichannelOrchestrator {
           onProfileLinked: (p) => {
             profile = p;
           },
-          onEscalate: async () => {
+          onEscalate: async (reason?: string) => {
             escalated = true;
             await admin
               .from('conversations')
-              .update({ status: 'human_handover', updated_at: new Date().toISOString() })
+              .update({
+                status: 'human_handover',
+                handover_reason: reason || 'Escalated to human concierge',
+                updated_at: new Date().toISOString(),
+              })
               .eq('id', conversation.id);
           },
         });

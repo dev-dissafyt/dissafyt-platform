@@ -471,6 +471,20 @@ export async function POST(request: NextRequest) {
     const fromPhone = message.from;
     const senderName = contact?.profile?.name || 'Valued Client';
     const messageType = message.type;
+    const rawReferral = message.referral || null;
+    const entryContext = rawReferral
+      ? {
+          source_type: rawReferral.source_type || 'ad',
+          source_id: rawReferral.source_id ? String(rawReferral.source_id) : undefined,
+          source_url: rawReferral.source_url ? String(rawReferral.source_url) : undefined,
+          headline: rawReferral.headline ? String(rawReferral.headline) : undefined,
+          body: rawReferral.body ? String(rawReferral.body) : undefined,
+          media_type: rawReferral.media_type ? String(rawReferral.media_type) : undefined,
+          image_url: rawReferral.image_url ? String(rawReferral.image_url) : undefined,
+          ctwa_clid: rawReferral.ctwa_clid ? String(rawReferral.ctwa_clid) : undefined,
+          captured_at: new Date().toISOString(),
+        }
+      : null;
 
     console.log(`[WhatsApp Inbound] From: ${fromPhone} (${senderName}), Type: ${messageType}`);
 
@@ -1185,6 +1199,11 @@ export async function POST(request: NextRequest) {
           fromAddress: fromPhone,
           senderName: profile?.full_name || senderName,
           text: rawText,
+          entryContext,
+          metadata: {
+            ...(message.id ? { meta_message_id: message.id } : {}),
+            ...(rawReferral ? { referral: rawReferral } : {}),
+          },
         });
 
         if (orchRes.handled && orchRes.replyText) {
@@ -1196,10 +1215,13 @@ export async function POST(request: NextRequest) {
         }
 
         if (orchRes.reason === 'human_handover') {
+          const inboxLink = orchRes.conversationId
+            ? `\n*Open Inbox:* https://admin.dissafyt.com/inbox?c=${orchRes.conversationId}`
+            : '';
           await alertCurtis(
             fromPhone,
             senderName,
-            `💬 *ACTIVE HANDOVER MESSAGE*\n\n*From:* ${senderName} (+${fromPhone})\n*Message:* "${rawText}"\n\nReply: https://wa.me/${fromPhone}`
+            `💬 *ACTIVE HANDOVER MESSAGE*\n\n*From:* ${senderName} (+${fromPhone})\n*Message:* "${rawText}"${inboxLink}\nWhatsApp: https://wa.me/${fromPhone}`
           );
           return NextResponse.json({ status: 'human_handover_forwarded' }, { status: 200 });
         }

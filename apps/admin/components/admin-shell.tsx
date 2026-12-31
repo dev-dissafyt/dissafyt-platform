@@ -14,14 +14,16 @@ import {
   DollarSign,
   Award,
   Store,
+  MessageSquare,
 } from 'lucide-react';
 import { OperatorSwitcher } from './operator-switcher';
-import { getActiveOperator, AdminOperator, DEFAULT_OPERATOR } from '../lib/operator';
+import { getActiveOperator, AdminOperator, DEFAULT_OPERATOR, adminFetch } from '../lib/operator';
 
 export function AdminShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [operator, setOperator] = useState<AdminOperator>(DEFAULT_OPERATOR);
   const [mounted, setMounted] = useState(false);
+  const [handoverCount, setHandoverCount] = useState(0);
 
   useEffect(() => {
     setOperator(getActiveOperator());
@@ -35,6 +37,30 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
   }, []);
 
   const isBranchScoped = mounted && (operator.role === 'barbershop_manager' || operator.role === 'barber');
+
+  useEffect(() => {
+    if (!mounted || isBranchScoped || pathname === '/login') return;
+    let active = true;
+    const loadCounts = async () => {
+      try {
+        const res = await adminFetch('/api/inbox?summary=1');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (active) setHandoverCount(Number(data?.counts?.human_handover || 0));
+      } catch {
+        // ignore
+      }
+    };
+    loadCounts();
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadCounts();
+    }, 15000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [mounted, isBranchScoped, pathname]);
 
   // On login page, render clean full-screen view without admin frame
   if (pathname === '/login') {
@@ -91,6 +117,25 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
               <Users className="h-4 w-4 text-amber-500" />
               <span>Customers</span>
             </Link>
+
+            {!isBranchScoped && (
+              <Link
+                href="/inbox"
+                className={`flex items-center justify-between rounded-md px-3 py-2 transition-colors ${
+                  pathname.startsWith('/inbox') ? 'bg-stone-800 text-white font-bold' : 'text-stone-300 hover:bg-stone-800 hover:text-white'
+                }`}
+              >
+                <div className="flex items-center space-x-3">
+                  <MessageSquare className="h-4 w-4 text-amber-500" />
+                  <span>Unified Inbox</span>
+                </div>
+                {handoverCount > 0 && (
+                  <span className="rounded-full bg-red-500/20 border border-red-500/40 px-1.5 py-0.5 text-[10px] font-mono font-bold text-red-300">
+                    {handoverCount}
+                  </span>
+                )}
+              </Link>
+            )}
 
             <Link
               href="/finance"

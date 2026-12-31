@@ -15,7 +15,7 @@ export interface ToolExecutionContext {
   fromAddress: string;
   senderName: string;
   profile: VerificationProfileSummary | null;
-  onEscalate: () => Promise<void>;
+  onEscalate: (reason?: string) => Promise<void>;
   onProfileLinked: (profile: VerificationProfileSummary) => void;
 }
 
@@ -444,16 +444,18 @@ export async function executeTool(
     }
 
     if (name === 'escalate_to_human') {
-      await ctx.onEscalate();
+      const summary = String(rawArgs.summary || 'Customer requested human assistance').slice(0, 400);
+      await ctx.onEscalate(summary);
       const alertPhone = ctx.tenant.escalation_phone || process.env.HUMAN_WHATSAPP_NUMBER || '27818082570';
       if (alertPhone && alertPhone !== ctx.fromAddress) {
-        const waLink = ctx.channel === 'whatsapp' || ctx.channel === 'voice' ? `\nReply: https://wa.me/${ctx.fromAddress}` : '';
+        const inboxLink = `https://admin.dissafyt.com/inbox?c=${ctx.conversationId}`;
+        const waLink = ctx.channel === 'whatsapp' || ctx.channel === 'voice' ? `\nWhatsApp: https://wa.me/${ctx.fromAddress}` : '';
         await WhatsAppService.sendTextMessage(
           alertPhone,
-          `🚨 *${ctx.channel.toUpperCase()} HANDOVER (${ctx.tenant.brand_name})*\n\n*From:* ${ctx.senderName} (${ctx.fromAddress})\n*Summary:* ${rawArgs.summary}${waLink}`
+          `🚨 *${ctx.channel.toUpperCase()} HANDOVER (${ctx.tenant.brand_name})*\n\n*From:* ${ctx.senderName} (${ctx.fromAddress})\n*Summary:* ${summary}\n*Open Inbox:* ${inboxLink}${waLink}`
         ).catch(() => {});
       }
-      return { ok: true, data: { escalated: true } };
+      return { ok: true, data: { escalated: true, inbox_url: `https://admin.dissafyt.com/inbox?c=${ctx.conversationId}` } };
     }
 
     return { ok: false, data: { error: `Unknown tool: ${name}` } };

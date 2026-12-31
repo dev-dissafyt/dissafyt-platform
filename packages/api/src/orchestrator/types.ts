@@ -13,6 +13,18 @@ export interface OrchestratorTenant {
   is_active: boolean;
 }
 
+export interface InboundEntryContext {
+  source_type?: string; // e.g. 'ad', 'story_reply', 'story_mention'
+  source_id?: string;
+  source_url?: string;
+  headline?: string;
+  body?: string;
+  media_type?: string;
+  image_url?: string;
+  ctwa_clid?: string;
+  captured_at?: string;
+}
+
 export interface InboundEnvelope {
   tenantId?: string;
   channel: OrchestratorChannel;
@@ -21,6 +33,7 @@ export interface InboundEnvelope {
   subject?: string;
   threadRef?: string | null; // Email Message-ID or Voice Call SID
   text: string;
+  entryContext?: InboundEntryContext | null;
   metadata?: Record<string, any>;
 }
 
