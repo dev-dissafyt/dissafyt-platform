@@ -1175,7 +1175,10 @@ export async function POST(request: NextRequest) {
       }
 
       // Primary path: route freeform WhatsApp conversation through the Omnichannel Orchestrator (Groq / OpenAI-compatible)
-      if (process.env.LLM_API_KEY || process.env.GROQ_API_KEY || process.env.OPENAI_API_KEY) {
+      const hasLlmApiKey = Boolean(process.env.LLM_API_KEY);
+      const hasGroqApiKey = Boolean(process.env.GROQ_API_KEY);
+      const hasOpenAiKey = Boolean(process.env.OPENAI_API_KEY);
+      if (hasLlmApiKey || hasGroqApiKey || hasOpenAiKey) {
         const orchRes = await OmnichannelOrchestrator.handle({
           tenantId: 'dissafyt',
           channel: 'whatsapp',
@@ -1201,7 +1204,39 @@ export async function POST(request: NextRequest) {
           return NextResponse.json({ status: 'human_handover_forwarded' }, { status: 200 });
         }
 
+        await AuditService.recordLog({
+          actor_email: 'system@whatsapp.dissafyt.com',
+          actor_role: 'system',
+          action: 'whatsapp.orchestrator_fallback',
+          entity_type: 'whatsapp_conversation',
+          entity_id: fromPhone,
+          changes: {
+            reason: orchRes.reason,
+            error: orchRes.error,
+            agent: orchRes.agent,
+            model: process.env.LLM_MODEL || null,
+            hasBaseUrl: Boolean(process.env.LLM_BASE_URL),
+            hasLlmApiKey,
+            hasGroqApiKey,
+          },
+        }).catch(() => {});
         console.warn('[WhatsApp Webhook] Orchestrator fell back to deterministic routing:', orchRes.reason, orchRes.error);
+      } else {
+        await AuditService.recordLog({
+          actor_email: 'system@whatsapp.dissafyt.com',
+          actor_role: 'system',
+          action: 'whatsapp.orchestrator_skipped',
+          entity_type: 'whatsapp_conversation',
+          entity_id: fromPhone,
+          changes: {
+            reason: 'missing_llm_api_key',
+            hasLlmApiKey,
+            hasGroqApiKey,
+            hasOpenAiKey,
+            hasBaseUrl: Boolean(process.env.LLM_BASE_URL),
+            model: process.env.LLM_MODEL || null,
+          },
+        }).catch(() => {});
       }
 
       // Deterministic fallback keyword shortcuts (zero-token / offline resilience)
