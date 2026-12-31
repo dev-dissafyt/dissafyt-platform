@@ -14,13 +14,51 @@ import {
   DollarSign,
   Menu,
   X,
+  MessageSquare,
 } from 'lucide-react';
 import { OperatorSwitcher } from './operator-switcher';
 import { getSupabaseBrowserClient } from '@dissafyt/database';
+import { adminFetch, getActiveOperator } from '@/lib/operator';
 
 export function AdminShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [handoverCount, setHandoverCount] = useState(0);
+  const [isPlatformAdmin, setIsPlatformAdmin] = useState(true);
+
+  useEffect(() => {
+    const op = getActiveOperator();
+    setIsPlatformAdmin(op.role === 'admin');
+    const onChanged = (e: any) => {
+      if (e.detail?.role) setIsPlatformAdmin(e.detail.role === 'admin');
+    };
+    window.addEventListener('admin_operator_changed', onChanged);
+    return () => window.removeEventListener('admin_operator_changed', onChanged);
+  }, []);
+
+  useEffect(() => {
+    if (!isPlatformAdmin || pathname === '/login' || pathname === '/admin/login') return;
+    let active = true;
+    const loadCounts = async () => {
+      try {
+        const res = await adminFetch('/api/inbox?summary=1');
+        if (!res.ok) return;
+        const data = await res.json();
+        if (active) setHandoverCount(Number(data?.counts?.human_handover || 0));
+      } catch {
+        // ignore
+      }
+    };
+    loadCounts();
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadCounts();
+    }, 15000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [isPlatformAdmin, pathname]);
 
   // Close mobile drawer on route transition
   useEffect(() => {
@@ -87,6 +125,21 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
         pathname.startsWith('/admin/customers/') ||
         pathname.startsWith('/customers/'),
     },
+    ...(isPlatformAdmin
+      ? [
+          {
+            name: 'Unified Inbox',
+            href: `${basePrefix}/inbox`,
+            icon: MessageSquare,
+            badge: handoverCount > 0 ? String(handoverCount) : undefined,
+            isActive:
+              pathname === '/admin/inbox' ||
+              pathname === '/inbox' ||
+              pathname.startsWith('/admin/inbox/') ||
+              pathname.startsWith('/inbox/'),
+          },
+        ]
+      : []),
     {
       name: 'Products & Catalog',
       href: `${basePrefix}/commerce`,

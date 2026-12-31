@@ -2,8 +2,9 @@
 
 import { useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription, Button, Input } from '@dissafyt/ui';
-import { Users, Shield, UserCheck, RefreshCw, Search, Mail, Download, Sparkles } from 'lucide-react';
-import { adminFetch } from '@/lib/operator';
+import { Users, Shield, UserCheck, RefreshCw, Search, Mail, Download, Sparkles, MessageSquare } from 'lucide-react';
+import { adminFetch, getActiveOperator, AdminOperator, DEFAULT_OPERATOR } from '@/lib/operator';
+import { CustomerHistoryDrawer } from './customer-history-drawer';
 
 interface UserItem {
   id: string;
@@ -30,6 +31,9 @@ export default function AdminCustomersPage() {
   const [loadingSubscribers, setLoadingSubscribers] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [operator, setOperator] = useState<AdminOperator>(DEFAULT_OPERATOR);
+  const [mounted, setMounted] = useState(false);
+  const [selectedCustomer, setSelectedCustomer] = useState<UserItem | null>(null);
 
   async function loadUsers() {
     setLoading(true);
@@ -59,9 +63,13 @@ export default function AdminCustomersPage() {
   }
 
   useEffect(() => {
+    setOperator(getActiveOperator());
+    setMounted(true);
     loadUsers();
     loadSubscribers();
   }, []);
+
+  const isPlatformAdmin = mounted && operator.role === 'admin';
 
   function exportSubscribersCSV() {
     if (subscribers.length === 0) return;
@@ -218,7 +226,19 @@ export default function AdminCustomersPage() {
                     return (
                       <tr key={user.id} className="hover:bg-stone-800/40">
                         <td className="py-3 px-4 font-medium text-white">
-                          <div>{user.full_name || 'Anonymous User'}</div>
+                          {isPlatformAdmin ? (
+                            <button
+                              type="button"
+                              onClick={() => setSelectedCustomer(user)}
+                              className="group inline-flex items-center gap-1.5 text-left hover:text-amber-400 transition-colors"
+                              title="View omnichannel chat history"
+                            >
+                              <span className="group-hover:underline">{user.full_name || 'Anonymous User'}</span>
+                              <MessageSquare className="h-3.5 w-3.5 text-stone-600 group-hover:text-amber-400" />
+                            </button>
+                          ) : (
+                            <div>{user.full_name || 'Anonymous User'}</div>
+                          )}
                           <div className="text-xs text-stone-500 font-mono">{user.email}</div>
                           <div className="text-[10px] text-stone-600 font-mono">{user.id}</div>
                         </td>
@@ -369,6 +389,11 @@ export default function AdminCustomersPage() {
       </Card>
     </div>
   )}
+
+      <CustomerHistoryDrawer
+        customer={selectedCustomer}
+        onClose={() => setSelectedCustomer(null)}
+      />
 </div>
 );
 }
