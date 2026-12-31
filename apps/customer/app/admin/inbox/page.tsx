@@ -310,7 +310,7 @@ function InboxContent() {
             )}
           </h1>
           <p className="text-xs text-stone-400">
-            WhatsApp, Email, and Voice transcripts in one queue. Replying pauses the AI automatically.
+            WhatsApp, Email (<span className="font-mono text-stone-300">letstalk@dissafyt.com</span> — <span className="font-mono">concierge@</span> is no-reply), and Voice transcripts in one queue. Replying pauses AI automatically.
           </p>
         </div>
         <Button

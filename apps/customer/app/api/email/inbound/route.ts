@@ -64,12 +64,22 @@ export async function POST(request: NextRequest) {
     const data = payload?.data || payload;
     const rawFrom = Array.isArray(data.from) ? data.from[0] : data.from || '';
     const { email: senderEmail, name: senderName } = extractEmailAddress(String(rawFrom));
+    const toList = Array.isArray(data.to)
+      ? data.to.map((addr: any) => extractEmailAddress(String(addr)).email)
+      : data.to
+        ? [extractEmailAddress(String(data.to)).email]
+        : [];
     const subject = String(data.subject || 'Dissafyt Inquiry').trim();
     const messageId = data.message_id || data.messageId || data.headers?.['message-id'] || null;
     const textBody = String(data.text || stripHtml(data.html || '')).trim();
 
     if (!senderEmail || !senderEmail.includes('@') || !textBody) {
       return NextResponse.json({ status: 'ignored', reason: 'missing_sender_or_body' }, { status: 200 });
+    }
+
+    // concierge@dissafyt.com is strictly no-reply; conversational email lives on letstalk@dissafyt.com
+    if (toList.length > 0 && toList.every((addr: string) => addr === 'concierge@dissafyt.com')) {
+      return NextResponse.json({ status: 'ignored', reason: 'noreply_mailbox' }, { status: 200 });
     }
 
     // Prevent auto-reply loops from our own sender domain or mailer-daemon
@@ -90,6 +100,9 @@ export async function POST(request: NextRequest) {
       subject,
       threadRef: messageId,
       text: `Subject: ${subject}\n\n${textBody}`,
+      metadata: {
+        to: toList.length > 0 ? toList : ['letstalk@dissafyt.com'],
+      },
     });
 
     if (!orchRes.handled || !orchRes.replyText) {
@@ -105,6 +118,8 @@ export async function POST(request: NextRequest) {
       .replace(/\n/g, '<br/>');
 
     await EmailService.send({
+      from: EmailService.SUPPORT_FROM,
+      replyTo: 'letstalk@dissafyt.com',
       to: senderEmail,
       subject: replySubject,
       text: orchRes.replyText,

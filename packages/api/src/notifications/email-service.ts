@@ -148,8 +148,9 @@ export interface PreorderDropMilestonePayload {
 }
 
 export class EmailService {
-  private static readonly DEFAULT_FROM = 'Dissafyt Concierge <concierge@dissafyt.com>';
+  private static readonly DEFAULT_FROM = 'Dissafyt Concierge (No-Reply) <concierge@dissafyt.com>';
   private static readonly DEFAULT_REPLY_TO = 'letstalk@dissafyt.com';
+  static readonly SUPPORT_FROM = 'Dissafyt <letstalk@dissafyt.com>';
 
   private static getApiKey(): string | null {
     return (

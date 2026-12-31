@@ -105,6 +105,8 @@ export async function POST(
         .replace(/\n/g, '<br/>');
 
       const emailRes = await EmailService.send({
+        from: EmailService.SUPPORT_FROM,
+        replyTo: 'letstalk@dissafyt.com',
         to: conversation.external_address,
         subject: replySubject,
         text: replyText,
