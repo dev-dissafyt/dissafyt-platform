@@ -1,8 +1,28 @@
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
-import { EmailService, OmnichannelOrchestrator } from '@dissafyt/api';
+import { AuditService, EmailService, OmnichannelOrchestrator } from '@dissafyt/api';
 
 export const dynamic = 'force-dynamic';
+
+async function fetchResendReceivedEmail(emailId: string): Promise<{ text?: string; html?: string; error?: string }> {
+  const apiKey = process.env.RESEND_API_KEY || process.env.RESEND_API;
+  if (!apiKey) return { error: 'RESEND_API_KEY missing' };
+  try {
+    const res = await fetch(`https://api.resend.com/emails/receiving/${encodeURIComponent(emailId)}`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+    });
+    if (!res.ok) {
+      return { error: `Resend receiving fetch HTTP ${res.status}` };
+    }
+    const json = await res.json();
+    return {
+      text: typeof json?.text === 'string' ? json.text : undefined,
+      html: typeof json?.html === 'string' ? json.html : undefined,
+    };
+  } catch (err: any) {
+    return { error: err?.message || 'Resend receiving fetch failed' };
+  }
+}
 
 function extractEmailAddress(raw: string): { email: string; name?: string } {
   const match = (raw || '').match(/^(?:"?([^"<]+)"?\s*)?<([^>]+)>$/);
@@ -71,10 +91,43 @@ export async function POST(request: NextRequest) {
         : [];
     const subject = String(data.subject || 'Dissafyt Inquiry').trim();
     const messageId = data.message_id || data.messageId || data.headers?.['message-id'] || null;
-    const textBody = String(data.text || stripHtml(data.html || '')).trim();
+    const emailId = data.email_id || data.emailId || null;
+    let rawText = String(data.text || '').trim();
+    let rawHtml = String(data.html || '').trim();
+    let fetchError: string | null = null;
+
+    // Resend's email.received webhook omits bodies; fetch full content from /emails/receiving/:id
+    if (!rawText && !rawHtml && emailId) {
+      const fetched = await fetchResendReceivedEmail(String(emailId));
+      if (fetched.text) rawText = fetched.text.trim();
+      if (fetched.html) rawHtml = fetched.html.trim();
+      if (fetched.error) fetchError = fetched.error;
+    }
+
+    const textBody = rawText || stripHtml(rawHtml);
+
+    await AuditService.recordLog({
+      actor_email: senderEmail || 'unknown@email.dissafyt.com',
+      actor_role: 'customer',
+      action: 'email.inbound_received',
+      entity_type: 'email_conversation',
+      entity_id: String(emailId || messageId || senderEmail || 'unknown'),
+      entity_name: senderName || senderEmail,
+      changes: {
+        event_type: payload?.type || 'flat',
+        to: toList,
+        subject: subject.slice(0, 140),
+        has_body: Boolean(textBody),
+        fetched_via_api: Boolean(!data.text && !data.html && emailId),
+        fetch_error: fetchError,
+      },
+    }).catch(() => {});
 
     if (!senderEmail || !senderEmail.includes('@') || !textBody) {
-      return NextResponse.json({ status: 'ignored', reason: 'missing_sender_or_body' }, { status: 200 });
+      return NextResponse.json(
+        { status: 'ignored', reason: 'missing_sender_or_body', fetchError },
+        { status: 200 }
+      );
     }
 
     // concierge@dissafyt.com is strictly no-reply; conversational email lives on letstalk@dissafyt.com
@@ -82,9 +135,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ status: 'ignored', reason: 'noreply_mailbox' }, { status: 200 });
     }
 
-    // Prevent auto-reply loops from our own sender domain or mailer-daemon
+    // Prevent auto-reply loops from our own automated mailboxes or mailer-daemon (still allows curtislee@dissafyt.com tests!)
     if (
-      senderEmail.endsWith('@dissafyt.com') ||
+      senderEmail === 'letstalk@dissafyt.com' ||
+      senderEmail === 'concierge@dissafyt.com' ||
       senderEmail.includes('no-reply') ||
       senderEmail.includes('noreply') ||
       senderEmail.includes('mailer-daemon')
@@ -102,6 +156,7 @@ export async function POST(request: NextRequest) {
       text: `Subject: ${subject}\n\n${textBody}`,
       metadata: {
         to: toList.length > 0 ? toList : ['letstalk@dissafyt.com'],
+        ...(emailId ? { resend_email_id: String(emailId) } : {}),
       },
     });
 
