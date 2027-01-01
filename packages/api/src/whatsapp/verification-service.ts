@@ -242,9 +242,52 @@ export class VerificationService {
           ? { phone: target, phone_verified_at: nowIso, updated_at: nowIso }
           : { email_verified_at: nowIso, updated_at: nowIso };
       await admin.from('profiles').update(profileUpdate).eq('id', targetUserId);
+      await this.backfillConversationLinks(
+        targetUserId,
+        channel === 'email' ? target : null,
+        channel === 'whatsapp' ? target : null
+      );
     }
 
     return { valid: true };
+  }
+
+  /**
+   * Stitches orphaned guest conversations (WhatsApp/Email/Voice) to a verified profile_id
+   * so pre-signup chats immediately unify under one customer identity.
+   */
+  static async backfillConversationLinks(
+    profileId: string,
+    email?: string | null,
+    phone?: string | null
+  ): Promise<void> {
+    if (!profileId) return;
+    try {
+      const admin = getSupabaseAdminClient();
+      const orParts: string[] = [];
+      const cleanEmail = (email || '').trim().toLowerCase();
+      if (cleanEmail && cleanEmail.includes('@')) {
+        orParts.push(`external_address.ilike.${cleanEmail}`);
+      }
+      const digits = (phone || '').replace(/[^0-9]/g, '');
+      if (digits) {
+        orParts.push(`external_address.eq.${digits}`);
+        if (digits.startsWith('0') && digits.length === 10) {
+          orParts.push(`external_address.eq.27${digits.slice(1)}`);
+        } else if (digits.startsWith('27') && digits.length === 11) {
+          orParts.push(`external_address.eq.0${digits.slice(2)}`);
+        }
+      }
+      if (orParts.length === 0) return;
+
+      await admin
+        .from('conversations')
+        .update({ profile_id: profileId, updated_at: new Date().toISOString() })
+        .is('profile_id', null)
+        .or(orParts.join(','));
+    } catch (err) {
+      console.warn('[VerificationService] backfillConversationLinks warning:', err);
+    }
   }
 
   /**
@@ -287,6 +330,7 @@ export class VerificationService {
         if (updErr) {
           return { success: false, error: updErr.message };
         }
+        await this.backfillConversationLinks(updated.id, normalizedEmail, cleanPhone);
         return { success: true, profile: updated as VerificationProfileSummary, isNewUser: false };
       }
 
@@ -326,6 +370,7 @@ export class VerificationService {
         return { success: false, error: profErr.message };
       }
 
+      await this.backfillConversationLinks(profile.id, normalizedEmail, cleanPhone);
       return { success: true, profile: profile as VerificationProfileSummary, isNewUser: true };
     } catch (err: any) {
       console.error('[VerificationService] linkVerifiedWhatsAppToEmail error:', err);

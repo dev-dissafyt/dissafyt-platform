@@ -1,10 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
-import { AuditService, EmailService, OmnichannelOrchestrator } from '@dissafyt/api';
+import { AuditService, EmailService, OmnichannelOrchestrator, WhatsAppService } from '@dissafyt/api';
+import { getSupabaseAdminClient } from '@dissafyt/database';
 
 export const dynamic = 'force-dynamic';
 
-async function fetchResendReceivedEmail(emailId: string): Promise<{ text?: string; html?: string; error?: string }> {
+async function fetchResendReceivedEmail(emailId: string): Promise<{ text?: string; html?: string; headers?: Record<string, string>; error?: string }> {
   const apiKey = process.env.RESEND_API_KEY || process.env.RESEND_API;
   if (!apiKey) return { error: 'RESEND_API_KEY missing' };
   try {
@@ -18,10 +19,26 @@ async function fetchResendReceivedEmail(emailId: string): Promise<{ text?: strin
     return {
       text: typeof json?.text === 'string' ? json.text : undefined,
       html: typeof json?.html === 'string' ? json.html : undefined,
+      headers: json?.headers && typeof json.headers === 'object' ? json.headers : undefined,
     };
   } catch (err: any) {
     return { error: err?.message || 'Resend receiving fetch failed' };
   }
+}
+
+function stripQuotedReply(text: string): string {
+  const lines = (text || '').replace(/\r\n/g, '\n').split('\n');
+  const out: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^On .+ wrote:$/i.test(trimmed)) break;
+    if (/^From:\s+.+$/i.test(trimmed) && out.length > 0) break;
+    if (/^-{3,}\s*Original Message\s*-{3,}$/i.test(trimmed)) break;
+    if (trimmed.startsWith('>')) continue;
+    out.push(line);
+  }
+  const cleaned = out.join('\n').trim();
+  return cleaned || (text || '').trim();
 }
 
 function extractEmailAddress(raw: string): { email: string; name?: string } {
@@ -97,14 +114,22 @@ export async function POST(request: NextRequest) {
     let fetchError: string | null = null;
 
     // Resend's email.received webhook omits bodies; fetch full content from /emails/receiving/:id
+    let receivedHeaders: Record<string, string> = data.headers || {};
     if (!rawText && !rawHtml && emailId) {
       const fetched = await fetchResendReceivedEmail(String(emailId));
       if (fetched.text) rawText = fetched.text.trim();
       if (fetched.html) rawHtml = fetched.html.trim();
+      if (fetched.headers) receivedHeaders = { ...receivedHeaders, ...fetched.headers };
       if (fetched.error) fetchError = fetched.error;
     }
 
-    const textBody = rawText || stripHtml(rawHtml);
+    const rawBodyCombined = rawText || stripHtml(rawHtml);
+    const textBody = stripQuotedReply(rawBodyCombined);
+    const toListLower = toList.map((a: string) => a.toLowerCase());
+    const ccList: string[] = Array.isArray(data.cc)
+      ? data.cc.map((addr: any) => extractEmailAddress(String(addr)).email.toLowerCase())
+      : [];
+    const recipientList = [...toListLower, ...ccList];
 
     await AuditService.recordLog({
       actor_email: senderEmail || 'unknown@email.dissafyt.com',
@@ -115,7 +140,9 @@ export async function POST(request: NextRequest) {
       entity_name: senderName || senderEmail,
       changes: {
         event_type: payload?.type || 'flat',
-        to: toList,
+        to: toListLower,
+        cc: ccList,
+        message_id: messageId,
         subject: subject.slice(0, 140),
         has_body: Boolean(textBody),
         fetched_via_api: Boolean(!data.text && !data.html && emailId),
@@ -130,20 +157,57 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // concierge@dissafyt.com is strictly no-reply; conversational email lives on letstalk@dissafyt.com
-    if (toList.length > 0 && toList.every((addr: string) => addr === 'concierge@dissafyt.com')) {
-      return NextResponse.json({ status: 'ignored', reason: 'noreply_mailbox' }, { status: 200 });
+    // ONLY ingest emails addressed to letstalk@dissafyt.com (ignores concierge@ no-reply & personal staff mailboxes like curtislee@)
+    if (recipientList.length > 0 && !recipientList.includes('letstalk@dissafyt.com')) {
+      return NextResponse.json({ status: 'ignored', reason: 'not_inbox_mailbox' }, { status: 200 });
     }
 
-    // Prevent auto-reply loops from our own automated mailboxes or mailer-daemon (still allows curtislee@dissafyt.com tests!)
+    // Auto-reply / out-of-office loop guard
+    const lowerHeaders: Record<string, string> = {};
+    for (const [k, v] of Object.entries(receivedHeaders || {})) {
+      lowerHeaders[k.toLowerCase()] = String(v || '').toLowerCase();
+    }
+    const isAutoSubmitted =
+      Boolean(lowerHeaders['auto-submitted'] && lowerHeaders['auto-submitted'] !== 'no') ||
+      ['bulk', 'junk', 'auto_reply'].includes(lowerHeaders['precedence'] || '');
+
     if (
+      isAutoSubmitted ||
       senderEmail === 'letstalk@dissafyt.com' ||
       senderEmail === 'concierge@dissafyt.com' ||
       senderEmail.includes('no-reply') ||
       senderEmail.includes('noreply') ||
-      senderEmail.includes('mailer-daemon')
+      senderEmail.includes('mailer-daemon') ||
+      senderEmail.includes('postmaster')
     ) {
       return NextResponse.json({ status: 'ignored', reason: 'loop_protection' }, { status: 200 });
+    }
+
+    // Deduplicate webhook retries / multi-recipient duplicates by RFC Message-ID or Resend email_id
+    const admin = getSupabaseAdminClient();
+    if (messageId) {
+      const { data: dupMsg } = await admin
+        .from('conversation_messages')
+        .select('id')
+        .eq('channel', 'email')
+        .eq('metadata->>message_id', String(messageId))
+        .limit(1)
+        .maybeSingle();
+      if (dupMsg) {
+        return NextResponse.json({ status: 'ignored', reason: 'duplicate_message_id' }, { status: 200 });
+      }
+    }
+    if (emailId) {
+      const { data: dupEmail } = await admin
+        .from('conversation_messages')
+        .select('id')
+        .eq('channel', 'email')
+        .eq('metadata->>resend_email_id', String(emailId))
+        .limit(1)
+        .maybeSingle();
+      if (dupEmail) {
+        return NextResponse.json({ status: 'ignored', reason: 'duplicate_email_id' }, { status: 200 });
+      }
     }
 
     const orchRes = await OmnichannelOrchestrator.handle({
@@ -155,10 +219,24 @@ export async function POST(request: NextRequest) {
       threadRef: messageId,
       text: `Subject: ${subject}\n\n${textBody}`,
       metadata: {
-        to: toList.length > 0 ? toList : ['letstalk@dissafyt.com'],
+        to: toListLower.length > 0 ? toListLower : ['letstalk@dissafyt.com'],
+        subject,
+        ...(messageId ? { message_id: String(messageId) } : {}),
         ...(emailId ? { resend_email_id: String(emailId) } : {}),
       },
     });
+
+    if (orchRes.reason === 'human_handover') {
+      const alertPhone = process.env.ADMIN_ALERT_PHONE || process.env.HUMAN_WHATSAPP_NUMBER || '27818082570';
+      await WhatsAppService.sendTextMessage(
+        alertPhone,
+        `📧 *EMAIL HANDOVER MESSAGE*\n\n*From:* ${senderName || senderEmail} (${senderEmail})\n*Subject:* ${subject}\n*Message:* "${textBody.slice(0, 300)}"\n*Open Inbox:* https://admin.dissafyt.com/inbox?c=${orchRes.conversationId}`
+      ).catch(() => {});
+      return NextResponse.json(
+        { status: 'human_handover_forwarded', conversationId: orchRes.conversationId },
+        { status: 200 }
+      );
+    }
 
     if (!orchRes.handled || !orchRes.replyText) {
       return NextResponse.json(

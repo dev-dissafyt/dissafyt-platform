@@ -44,7 +44,7 @@ export function AdminShell({ children }: { children: React.ReactNode }) {
         const res = await adminFetch('/api/inbox?summary=1');
         if (!res.ok) return;
         const data = await res.json();
-        if (active) setHandoverCount(Number(data?.counts?.human_handover || 0));
+        if (active) setHandoverCount(Number(data?.counts?.customers_needing_human ?? data?.counts?.human_handover ?? 0));
       } catch {
         // ignore
       }

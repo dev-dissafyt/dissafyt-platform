@@ -542,6 +542,36 @@ export async function POST(request: NextRequest) {
       ...(profile?.id && !session.profile_id ? { profile_id: profile.id } : {}),
     }).catch(() => {});
 
+    // Log EVERY WhatsApp inbound event into unified conversations (masking OTP codes so secrets never appear in Inbox)
+    const isOtpInput =
+      session.state === 'auth_awaiting_email_code' && /^\d{6}$/.test(inboundSummary.trim());
+    const safeInboundSummary = isOtpInput
+      ? '[6-digit verification code submitted]'
+      : inboundSummary;
+    const actionPreviewId =
+      messageType === 'interactive' && message.interactive?.type === 'list_reply'
+        ? message.interactive.list_reply?.id || null
+        : messageType === 'interactive' && message.interactive?.type === 'button_reply'
+          ? message.interactive.button_reply?.id || null
+          : null;
+
+    const unifiedConvId = await OmnichannelOrchestrator.logEvent({
+      tenantId: 'dissafyt',
+      channel: 'whatsapp',
+      fromAddress: fromPhone,
+      profileId: effectiveProfileId,
+      direction: 'inbound',
+      role: 'user',
+      body: safeInboundSummary || `[${messageType}]`,
+      entryContext,
+      metadata: {
+        ...(message.id ? { message_id: message.id } : {}),
+        message_type: messageType,
+        ...(actionPreviewId ? { action_id: actionPreviewId } : {}),
+        ...(rawReferral ? { referral: rawReferral } : {}),
+      },
+    });
+
     // =========================================================================
     // CASE 1: Native Interactive List Reply OR Button Reply
     // =========================================================================
@@ -644,6 +674,12 @@ export async function POST(request: NextRequest) {
       }
 
       if (actionId === 'menu_curtis' || actionId === 'btn_talk_curtis') {
+        if (unifiedConvId) {
+          await OmnichannelOrchestrator.setHandover(unifiedConvId, 'Customer tapped Talk with Curtis on WhatsApp');
+        }
+        const inboxLink = unifiedConvId
+          ? `\n*Open Inbox:* https://admin.dissafyt.com/inbox?c=${unifiedConvId}`
+          : '';
         await WhatsAppService.sendTextMessage(
           fromPhone,
           `🔥 *CONNECTED WITH CURTIS*\n\nHi *${senderName}*, Curtis has been notified and will jump straight into this chat shortly!\n\nReply here with any styling requests or questions.`
@@ -651,7 +687,7 @@ export async function POST(request: NextRequest) {
         await alertCurtis(
           fromPhone,
           senderName,
-          `🚨 *CLIENT CONCIERGE REQUEST*\n\n*${senderName}* (+${fromPhone}) tapped *Talk with Curtis* on WhatsApp!\n\n👉 Reply: https://wa.me/${fromPhone}`
+          `🚨 *CLIENT CONCIERGE REQUEST*\n\n*${senderName}* (+${fromPhone}) tapped *Talk with Curtis* on WhatsApp!${inboxLink}\n\n👉 Reply: https://wa.me/${fromPhone}`
         );
         await AuditService.recordLog({
           actor_email: `whatsapp:${fromPhone}`,
@@ -1200,6 +1236,7 @@ export async function POST(request: NextRequest) {
           senderName: profile?.full_name || senderName,
           text: rawText,
           entryContext,
+          skipInboundLog: true,
           metadata: {
             ...(message.id ? { meta_message_id: message.id } : {}),
             ...(rawReferral ? { referral: rawReferral } : {}),

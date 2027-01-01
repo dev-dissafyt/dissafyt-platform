@@ -134,6 +134,120 @@ export class OmnichannelOrchestrator {
     }
   }
 
+  /**
+   * Ensures a conversation exists and logs an inbound/outbound event directly
+   * (used for deterministic WhatsApp menu/account/OTP steps so every touchpoint appears in Unified Inbox).
+   */
+  static async logEvent(params: {
+    tenantId?: string;
+    channel: OrchestratorChannel;
+    fromAddress: string;
+    profileId?: string | null;
+    direction: 'inbound' | 'outbound';
+    role: 'user' | 'assistant' | 'human';
+    body: string;
+    entryContext?: InboundEnvelope['entryContext'];
+    metadata?: Record<string, any>;
+  }): Promise<string | null> {
+    try {
+      const admin = getSupabaseAdminClient();
+      const tenantId = params.tenantId || 'dissafyt';
+      const fromAddress =
+        params.channel === 'email'
+          ? params.fromAddress.trim().toLowerCase()
+          : params.fromAddress.replace(/[^0-9]/g, '');
+      const nowIso = new Date().toISOString();
+
+      // Dedupe by message_id if provided (handles Meta / Resend webhook retries)
+      const extMsgId = params.metadata?.message_id;
+      if (extMsgId) {
+        const { data: existingMsg } = await admin
+          .from('conversation_messages')
+          .select('conversation_id')
+          .eq('channel', params.channel)
+          .eq('metadata->>message_id', String(extMsgId))
+          .limit(1)
+          .maybeSingle();
+        if (existingMsg?.conversation_id) return existingMsg.conversation_id;
+      }
+
+      const { data: existingConv } = await admin
+        .from('conversations')
+        .select('id, profile_id')
+        .eq('tenant_id', tenantId)
+        .eq('channel', params.channel)
+        .eq('external_address', fromAddress)
+        .neq('status', 'closed')
+        .order('last_message_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      let conversationId: string | null = existingConv?.id || null;
+      if (conversationId) {
+        await admin
+          .from('conversations')
+          .update({
+            last_message_at: nowIso,
+            updated_at: nowIso,
+            ...(params.profileId && !existingConv?.profile_id ? { profile_id: params.profileId } : {}),
+            ...(params.entryContext ? { entry_context: params.entryContext } : {}),
+          })
+          .eq('id', conversationId);
+      } else {
+        const { data: created } = await admin
+          .from('conversations')
+          .insert({
+            tenant_id: tenantId,
+            profile_id: params.profileId || null,
+            channel: params.channel,
+            external_address: fromAddress,
+            status: 'ai_active',
+            active_agent: 'support',
+            entry_context: params.entryContext || null,
+            last_message_at: nowIso,
+          })
+          .select('id')
+          .single();
+        conversationId = created?.id || null;
+      }
+
+      if (!conversationId) return null;
+
+      await admin.from('conversation_messages').insert({
+        conversation_id: conversationId,
+        direction: params.direction,
+        channel: params.channel,
+        role: params.role,
+        body: params.body,
+        metadata: {
+          ...(params.metadata || {}),
+          ...(params.entryContext ? { entry_context: params.entryContext } : {}),
+        },
+      });
+
+      return conversationId;
+    } catch (err) {
+      console.warn('[Orchestrator] logEvent warning:', err);
+      return null;
+    }
+  }
+
+  static async setHandover(conversationId: string, reason: string): Promise<void> {
+    try {
+      const admin = getSupabaseAdminClient();
+      await admin
+        .from('conversations')
+        .update({
+          status: 'human_handover',
+          handover_reason: reason.slice(0, 400),
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', conversationId);
+    } catch (err) {
+      console.warn('[Orchestrator] setHandover warning:', err);
+    }
+  }
+
   static async handle(envelope: InboundEnvelope): Promise<OrchestratorResult> {
     const admin = getSupabaseAdminClient();
     const tenant = await this.loadTenant(envelope.tenantId || 'dissafyt');
@@ -197,19 +311,21 @@ export class OmnichannelOrchestrator {
       return { handled: false, reason: 'conversation_persist_failed' };
     }
 
-    // Log inbound message
-    await admin.from('conversation_messages').insert({
-      conversation_id: conversation.id,
-      direction: 'inbound',
-      channel: envelope.channel,
-      role: 'user',
-      body: envelope.text,
-      metadata: {
-        ...(envelope.metadata || {}),
-        ...(envelope.subject ? { subject: envelope.subject } : {}),
-        ...(envelope.entryContext ? { entry_context: envelope.entryContext } : {}),
-      },
-    });
+    // Log inbound message unless caller already persisted it (e.g. WhatsApp webhook deterministic pre-logger)
+    if (!envelope.skipInboundLog) {
+      await admin.from('conversation_messages').insert({
+        conversation_id: conversation.id,
+        direction: 'inbound',
+        channel: envelope.channel,
+        role: 'user',
+        body: envelope.text,
+        metadata: {
+          ...(envelope.metadata || {}),
+          ...(envelope.subject ? { subject: envelope.subject } : {}),
+          ...(envelope.entryContext ? { entry_context: envelope.entryContext } : {}),
+        },
+      });
+    }
 
     // Respect human takeover pause
     if (conversation.status === 'human_handover') {

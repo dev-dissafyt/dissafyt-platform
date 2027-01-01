@@ -24,20 +24,22 @@ import {
 } from 'lucide-react';
 import { adminFetch, getActiveOperator, AdminOperator, DEFAULT_OPERATOR } from '@/lib/operator';
 
-interface ConversationSummary {
-  id: string;
-  channel: 'whatsapp' | 'email' | 'voice';
-  external_address: string;
-  status: 'ai_active' | 'human_handover' | 'closed';
+interface CustomerItem {
+  customer_key: string;
+  profile_id: string | null;
+  display_name: string;
+  primary_address: string;
+  channels: Array<'whatsapp' | 'email' | 'voice'>;
+  conversation_ids: string[];
+  primary_conversation_id: string;
+  needs_human: boolean;
+  has_ai_active: boolean;
+  is_unread: boolean;
   active_agent: string;
   handover_reason?: string | null;
   entry_context?: any;
   last_message_at: string;
-  last_inbound_at?: string;
-  wa_window_hours?: number | null;
-  wa_window_expires_at?: string | null;
-  wa_window_open?: boolean;
-  is_unread?: boolean;
+  conversation_count: number;
   profile?: {
     id: string;
     full_name?: string | null;
@@ -49,13 +51,25 @@ interface ConversationSummary {
   last_message?: {
     direction: string;
     role: string;
+    channel?: string;
     body?: string | null;
     created_at: string;
   } | null;
 }
 
+interface ReplyTarget {
+  conversation_id: string;
+  channel: 'whatsapp' | 'email' | 'voice';
+  external_address: string;
+  status: 'ai_active' | 'human_handover' | 'closed';
+  wa_window_hours?: number | null;
+  wa_window_expires_at?: string | null;
+  wa_window_open: boolean;
+}
+
 interface MessageItem {
   id: string;
+  conversation_id: string;
   direction: 'inbound' | 'outbound';
   channel: 'whatsapp' | 'email' | 'voice';
   role: 'user' | 'assistant' | 'tool' | 'human';
@@ -65,9 +79,23 @@ interface MessageItem {
   created_at: string;
 }
 
-interface ThreadDetail {
-  conversation: ConversationSummary;
+interface UnifiedDetail {
+  customer: {
+    customer_key: string;
+    profile_id: string | null;
+    profile?: any;
+    display_name: string;
+    primary_address: string;
+    needs_human: boolean;
+    handover_reason?: string | null;
+    entry_context?: any;
+    channels: Array<'whatsapp' | 'email' | 'voice'>;
+    default_reply_channel: 'whatsapp' | 'email' | 'voice';
+  };
+  conversations: any[];
+  reply_targets: Record<string, ReplyTarget>;
   messages: MessageItem[];
+  operator_display_name: string;
   customer_context: {
     bookings: any[];
     orders: any[];
@@ -81,6 +109,8 @@ interface Counts {
   ai_active: number;
   closed: number;
   unread: number;
+  unique_customers?: number;
+  customers_needing_human?: number;
 }
 
 function timeAgo(iso?: string | null): string {
@@ -128,15 +158,19 @@ function InboxContent() {
 
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [channelFilter, setChannelFilter] = useState<string>('all');
+  const [timelineFilter, setTimelineFilter] = useState<'all' | 'whatsapp' | 'email' | 'voice'>('all');
   const [search, setSearch] = useState('');
   const [counts, setCounts] = useState<Counts>({ all: 0, human_handover: 0, ai_active: 0, closed: 0, unread: 0 });
-  const [items, setItems] = useState<ConversationSummary[]>([]);
+  const [customers, setCustomers] = useState<CustomerItem[]>([]);
   const [loadingList, setLoadingList] = useState(true);
 
-  const [selectedId, setSelectedId] = useState<string | null>(initialConvId);
-  const [detail, setDetail] = useState<ThreadDetail | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [selectedConvHint, setSelectedConvHint] = useState<string | null>(initialConvId);
+  const [detail, setDetail] = useState<UnifiedDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
 
+  const [replyChannel, setReplyChannel] = useState<'whatsapp' | 'email' | 'voice'>('whatsapp');
+  const [signWithName, setSignWithName] = useState(true);
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
@@ -160,7 +194,7 @@ function InboxContent() {
       if (!res.ok) return;
       const data = await res.json();
       setCounts(data.counts || { all: 0, human_handover: 0, ai_active: 0, closed: 0, unread: 0 });
-      setItems(data.conversations || []);
+      setCustomers(data.customers || []);
     } catch {
       // ignore transient network errors on poll
     } finally {
@@ -168,26 +202,41 @@ function InboxContent() {
     }
   }, [statusFilter, channelFilter, search]);
 
-  const loadDetail = useCallback(async (convId: string, markRead = false, silent = false) => {
-    if (!silent) setLoadingDetail(true);
-    try {
-      const res = await adminFetch(`/api/inbox/${convId}`);
-      if (!res.ok) return;
-      const data = (await res.json()) as ThreadDetail;
-      setDetail(data);
-      if (markRead) {
-        adminFetch(`/api/inbox/${convId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ markRead: true }),
-        }).catch(() => {});
+  const loadDetail = useCallback(
+    async (opts: { profileId?: string | null; addr?: string | null; convId?: string | null }, markRead = false, silent = false) => {
+      if (!silent) setLoadingDetail(true);
+      try {
+        const qs = new URLSearchParams();
+        if (opts.profileId) qs.set('profileId', opts.profileId);
+        else if (opts.addr) qs.set('addr', opts.addr);
+        else if (opts.convId) qs.set('convId', opts.convId);
+        else return;
+
+        const res = await adminFetch(`/api/inbox/thread?${qs.toString()}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as UnifiedDetail;
+        setDetail(data);
+        setSelectedKey(data.customer.customer_key);
+        if (!silent) {
+          setReplyChannel(data.customer.default_reply_channel);
+        }
+        if (markRead) {
+          for (const c of data.conversations || []) {
+            adminFetch(`/api/inbox/${c.id}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ markRead: true }),
+            }).catch(() => {});
+          }
+        }
+      } catch {
+        // ignore
+      } finally {
+        if (!silent) setLoadingDetail(false);
       }
-    } catch {
-      // ignore
-    } finally {
-      if (!silent) setLoadingDetail(false);
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     if (!mounted || operator.role !== 'admin') return;
@@ -195,61 +244,92 @@ function InboxContent() {
   }, [mounted, operator.role, loadList]);
 
   useEffect(() => {
-    if (!mounted || operator.role !== 'admin' || !selectedId) return;
-    loadDetail(selectedId, true);
-  }, [mounted, operator.role, selectedId, loadDetail]);
+    if (!mounted || operator.role !== 'admin' || !selectedConvHint) return;
+    loadDetail({ convId: selectedConvHint }, true);
+    setSelectedConvHint(null);
+  }, [mounted, operator.role, selectedConvHint, loadDetail]);
 
-  // Lightweight 6s polling for near-realtime updates (zero extra infra)
+  // 6s near-realtime polling (zero extra infra)
   useEffect(() => {
     if (!mounted || operator.role !== 'admin') return;
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       loadList(true);
-      if (selectedId) loadDetail(selectedId, false, true);
+      if (detail?.customer) {
+        loadDetail(
+          {
+            profileId: detail.customer.profile_id,
+            addr: detail.customer.profile_id ? null : detail.customer.primary_address,
+          },
+          false,
+          true
+        );
+      }
     }, 6000);
     return () => clearInterval(timer);
-  }, [mounted, operator.role, selectedId, loadList, loadDetail]);
+  }, [mounted, operator.role, detail?.customer?.customer_key, loadList, loadDetail]);
 
   useEffect(() => {
     if (bottomRef.current) {
       bottomRef.current.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [detail?.messages?.length]);
+  }, [detail?.messages?.length, timelineFilter]);
 
-  const selectConversation = (id: string) => {
-    setSelectedId(id);
+  const selectCustomer = (cu: CustomerItem) => {
+    setSelectedKey(cu.customer_key);
+    setTimelineFilter('all');
     setBanner(null);
-    router.replace(`${inboxBasePath}?c=${id}`, { scroll: false });
+    loadDetail(
+      {
+        profileId: cu.profile_id,
+        addr: cu.profile_id ? null : cu.primary_address,
+      },
+      true
+    );
+    router.replace(`${inboxBasePath}?c=${cu.primary_conversation_id}`, { scroll: false });
   };
 
-  const handleStatusChange = async (nextStatus: 'ai_active' | 'human_handover' | 'closed') => {
-    if (!selectedId) return;
+  const activeReplyTarget: ReplyTarget | null =
+    detail?.reply_targets?.[replyChannel] ||
+    (detail ? Object.values(detail.reply_targets)[0] || null : null);
+
+  const handleBulkStatusChange = async (nextStatus: 'ai_active' | 'human_handover' | 'closed') => {
+    if (!detail?.conversations?.length) return;
     setUpdatingStatus(true);
     setBanner(null);
     try {
-      const res = await adminFetch(`/api/inbox/${selectedId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          status: nextStatus,
-          ...(nextStatus === 'human_handover' ? { handover_reason: 'Admin took over conversation' } : {}),
-        }),
+      await Promise.all(
+        detail.conversations.map((c: any) =>
+          adminFetch(`/api/inbox/${c.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              status: nextStatus,
+              ...(nextStatus === 'human_handover' ? { handover_reason: 'Admin took over customer' } : {}),
+            }),
+          })
+        )
+      );
+      setBanner({
+        type: 'ok',
+        text:
+          nextStatus === 'human_handover'
+            ? 'AI paused across all channels for this customer.'
+            : nextStatus === 'ai_active'
+            ? 'Handed back to AI Concierge.'
+            : 'All threads closed for this customer.',
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        setBanner({ type: 'err', text: err.error || 'Could not update status.' });
-      } else {
-        setBanner({
-          type: 'ok',
-          text:
-            nextStatus === 'human_handover'
-              ? 'AI paused — you now own this thread.'
-              : nextStatus === 'ai_active'
-              ? 'Handed back to AI Concierge.'
-              : 'Conversation closed.',
-        });
-        await Promise.all([loadList(true), loadDetail(selectedId, false, true)]);
-      }
+      await Promise.all([
+        loadList(true),
+        loadDetail(
+          {
+            profileId: detail.customer.profile_id,
+            addr: detail.customer.profile_id ? null : detail.customer.primary_address,
+          },
+          false,
+          true
+        ),
+      ]);
     } finally {
       setUpdatingStatus(false);
     }
@@ -257,22 +337,37 @@ function InboxContent() {
 
   const handleSendReply = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedId || !replyText.trim()) return;
+    if (!activeReplyTarget || !replyText.trim()) return;
     setSending(true);
     setBanner(null);
     try {
-      const res = await adminFetch(`/api/inbox/${selectedId}/reply`, {
+      const res = await adminFetch(`/api/inbox/${activeReplyTarget.conversation_id}/reply`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: replyText.trim() }),
+        body: JSON.stringify({ text: replyText.trim(), signWithName }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setBanner({ type: 'err', text: data.error || 'Failed to send reply.' });
       } else {
         setReplyText('');
-        setBanner({ type: 'ok', text: 'Reply sent — AI paused for this thread.' });
-        await Promise.all([loadList(true), loadDetail(selectedId, false, true)]);
+        setBanner({
+          type: 'ok',
+          text: `Sent via ${activeReplyTarget.channel.toUpperCase()} — AI paused on this channel.`,
+        });
+        await Promise.all([
+          loadList(true),
+          detail?.customer
+            ? loadDetail(
+                {
+                  profileId: detail.customer.profile_id,
+                  addr: detail.customer.profile_id ? null : detail.customer.primary_address,
+                },
+                false,
+                true
+              )
+            : Promise.resolve(),
+        ]);
       }
     } finally {
       setSending(false);
@@ -291,9 +386,13 @@ function InboxContent() {
     );
   }
 
-  const activeConv = detail?.conversation || null;
-  const waExpired = activeConv?.channel === 'whatsapp' && activeConv.wa_window_open === false;
-  const isVoice = activeConv?.channel === 'voice';
+  const visibleMessages = (detail?.messages || []).filter((m) =>
+    timelineFilter === 'all' ? true : m.channel === timelineFilter
+  );
+
+  const waExpired = activeReplyTarget?.channel === 'whatsapp' && activeReplyTarget.wa_window_open === false;
+  const isVoiceTarget = activeReplyTarget?.channel === 'voice';
+  const needingHumanCount = counts.customers_needing_human ?? counts.human_handover;
 
   return (
     <div className="h-[calc(100dvh-4rem)] flex flex-col gap-3">
@@ -303,14 +402,14 @@ function InboxContent() {
           <h1 className="text-2xl font-bold text-white flex items-center gap-2">
             <MessageSquare className="h-6 w-6 text-amber-500" />
             Unified Inbox
-            {counts.human_handover > 0 && (
+            {needingHumanCount > 0 && (
               <span className="rounded-full bg-red-500/20 border border-red-500/40 px-2 py-0.5 text-xs font-mono font-bold text-red-300">
-                {counts.human_handover} needs human
+                {needingHumanCount} needs human
               </span>
             )}
           </h1>
           <p className="text-xs text-stone-400">
-            WhatsApp, Email (<span className="font-mono text-stone-300">letstalk@dissafyt.com</span> — <span className="font-mono">concierge@</span> is no-reply), and Voice transcripts in one queue. Replying pauses AI automatically.
+            One consolidated view per customer across WhatsApp, Email (<span className="font-mono text-stone-300">letstalk@dissafyt.com</span> — <span className="font-mono">concierge@</span> is no-reply), and Calls.
           </p>
         </div>
         <Button
@@ -318,7 +417,15 @@ function InboxContent() {
           size="sm"
           onClick={() => {
             loadList();
-            if (selectedId) loadDetail(selectedId, false);
+            if (detail?.customer) {
+              loadDetail(
+                {
+                  profileId: detail.customer.profile_id,
+                  addr: detail.customer.profile_id ? null : detail.customer.primary_address,
+                },
+                false
+              );
+            }
           }}
           className="border-stone-700 text-stone-300 hover:bg-stone-800"
         >
@@ -326,9 +433,9 @@ function InboxContent() {
         </Button>
       </div>
 
-      {/* Main 3-Pane Workspace */}
+      {/* Main 3-Pane Customer-First Workspace */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3">
-        {/* Left Queue */}
+        {/* Left Queue — 1 row per customer */}
         <div className="lg:col-span-4 xl:col-span-3 flex flex-col min-h-0 rounded-lg border border-stone-800 bg-stone-900/50 overflow-hidden">
           <div className="p-2.5 border-b border-stone-800 space-y-2 shrink-0">
             <div className="relative">
@@ -336,18 +443,17 @@ function InboxContent() {
               <Input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search name, phone, email..."
+                placeholder="Search customer, phone, email..."
                 className="pl-8 h-8 text-xs bg-stone-950 border-stone-800"
               />
             </div>
 
-            {/* Status Tabs */}
             <div className="flex flex-wrap gap-1">
               {[
-                { key: 'all', label: `All (${counts.all})` },
-                { key: 'human_handover', label: `Human (${counts.human_handover})` },
-                { key: 'ai_active', label: `AI (${counts.ai_active})` },
-                { key: 'closed', label: `Closed (${counts.closed})` },
+                { key: 'all', label: `All (${counts.unique_customers ?? customers.length})` },
+                { key: 'human_handover', label: `Human (${needingHumanCount})` },
+                { key: 'ai_active', label: `AI` },
+                { key: 'closed', label: `Closed` },
               ].map((tab) => (
                 <button
                   key={tab.key}
@@ -365,7 +471,6 @@ function InboxContent() {
               ))}
             </div>
 
-            {/* Channel Tabs */}
             <div className="flex items-center gap-1 text-[11px]">
               {[
                 { key: 'all', label: 'All' },
@@ -391,54 +496,56 @@ function InboxContent() {
             </div>
           </div>
 
-          {/* Queue List */}
           <div className="flex-1 overflow-y-auto divide-y divide-stone-800/70">
             {loadingList ? (
-              <div className="p-6 text-center text-xs text-stone-500">Loading threads...</div>
-            ) : items.length === 0 ? (
-              <div className="p-6 text-center text-xs text-stone-500">No conversations match this filter.</div>
+              <div className="p-6 text-center text-xs text-stone-500">Loading customers...</div>
+            ) : customers.length === 0 ? (
+              <div className="p-6 text-center text-xs text-stone-500">No customers match this filter.</div>
             ) : (
-              items.map((item) => {
-                const displayName = item.profile?.full_name || item.external_address;
-                const active = item.id === selectedId;
+              customers.map((cu) => {
+                const active = cu.customer_key === selectedKey;
                 return (
                   <button
-                    key={item.id}
-                    onClick={() => selectConversation(item.id)}
+                    key={cu.customer_key}
+                    onClick={() => selectCustomer(cu)}
                     className={`w-full text-left p-3 transition-colors hover:bg-stone-800/50 ${
                       active ? 'bg-stone-800/80 border-l-2 border-amber-500' : ''
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 min-w-0">
-                        <ChannelIcon channel={item.channel} />
-                        <span className="text-xs font-semibold text-white truncate">{displayName}</span>
-                        {item.is_unread && <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0" />}
+                        <span className="text-xs font-semibold text-white truncate">{cu.display_name}</span>
+                        {cu.is_unread && <span className="h-2 w-2 rounded-full bg-amber-400 shrink-0" />}
                       </div>
-                      <span className="text-[10px] text-stone-500 shrink-0">{timeAgo(item.last_message_at)}</span>
+                      <span className="text-[10px] text-stone-500 shrink-0">{timeAgo(cu.last_message_at)}</span>
                     </div>
 
-                    <div className="mt-1 flex items-center gap-1.5">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <div className="inline-flex items-center gap-1 rounded bg-stone-950 border border-stone-800 px-1.5 py-0.5">
+                        {cu.channels.map((ch) => (
+                          <ChannelIcon key={ch} channel={ch} className="h-3 w-3" />
+                        ))}
+                      </div>
                       <span
-                        className={`rounded px-1.5 py-0.2 text-[9px] font-mono uppercase font-bold ${
-                          item.status === 'human_handover'
+                        className={`rounded px-1.5 py-0.5 text-[9px] font-mono uppercase font-bold ${
+                          cu.needs_human
                             ? 'bg-red-500/20 text-red-300 border border-red-500/30'
-                            : item.status === 'ai_active'
+                            : cu.has_ai_active
                             ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                             : 'bg-stone-800 text-stone-400'
                         }`}
                       >
-                        {item.status === 'human_handover' ? 'Needs Human' : item.status === 'ai_active' ? `AI · ${item.active_agent}` : 'Closed'}
+                        {cu.needs_human ? 'Needs Human' : cu.has_ai_active ? 'AI Active' : 'Closed'}
                       </span>
-                      {item.entry_context?.source_type && (
-                        <span className="rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1.5 py-0.2 text-[9px] font-mono uppercase">
-                          {item.entry_context.source_type}
+                      {!cu.profile_id && (
+                        <span className="rounded bg-stone-800 text-stone-400 px-1 py-0.5 text-[9px] font-mono uppercase">
+                          Guest
                         </span>
                       )}
                     </div>
 
                     <p className="mt-1 text-[11px] text-stone-400 line-clamp-2">
-                      {item.last_message?.body || item.handover_reason || 'No messages yet'}
+                      {cu.last_message?.body || cu.handover_reason || 'No messages yet'}
                     </p>
                   </button>
                 );
@@ -447,96 +554,85 @@ function InboxContent() {
           </div>
         </div>
 
-        {/* Center Thread */}
+        {/* Center — Merged Customer Timeline */}
         <div className="lg:col-span-5 xl:col-span-6 flex flex-col min-h-0 rounded-lg border border-stone-800 bg-stone-900/50 overflow-hidden">
-          {!selectedId || !activeConv ? (
+          {!detail?.customer ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-stone-500">
               <MessageSquare className="h-10 w-10 text-stone-700 mb-3" />
-              <p className="text-sm font-medium text-stone-400">Select a conversation to view &amp; reply</p>
-              <p className="text-xs text-stone-600 mt-1">Threads needing human help appear at the top.</p>
+              <p className="text-sm font-medium text-stone-400">Select a customer to view all touchpoints</p>
+              <p className="text-xs text-stone-600 mt-1">
+                WhatsApp, Email, and Calls automatically merge under one verified profile.
+              </p>
             </div>
           ) : (
             <>
-              {/* Thread Header */}
+              {/* Customer Header */}
               <div className="p-3 border-b border-stone-800 flex flex-wrap items-center justify-between gap-2 shrink-0 bg-stone-950/40">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    <ChannelIcon channel={activeConv.channel} className="h-4 w-4" />
                     <span className="font-semibold text-sm text-white truncate">
-                      {activeConv.profile?.full_name || activeConv.external_address}
+                      {detail.customer.display_name}
                     </span>
-                    <span className="text-[11px] text-stone-500 font-mono truncate">
-                      {activeConv.external_address}
-                    </span>
+                    <div className="inline-flex items-center gap-1">
+                      {detail.customer.channels.map((ch) => (
+                        <ChannelIcon key={ch} channel={ch} className="h-3.5 w-3.5" />
+                      ))}
+                    </div>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[10px]">
-                    <span
-                      className={`rounded px-1.5 py-0.5 font-mono uppercase font-bold ${
-                        activeConv.status === 'human_handover'
-                          ? 'bg-red-500/20 text-red-300'
-                          : activeConv.status === 'ai_active'
-                          ? 'bg-emerald-500/15 text-emerald-300'
-                          : 'bg-stone-800 text-stone-400'
-                      }`}
-                    >
-                      {activeConv.status === 'human_handover'
-                        ? 'Human Handover (AI Paused)'
-                        : activeConv.status === 'ai_active'
-                        ? `AI Active (${activeConv.active_agent})`
-                        : 'Closed'}
-                    </span>
-
-                    {activeConv.channel === 'whatsapp' && (
-                      <span
-                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono ${
-                          waExpired
-                            ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-                            : 'bg-stone-800 text-stone-300'
-                        }`}
-                      >
-                        <Clock className="h-3 w-3" />
-                        {activeConv.wa_window_hours === 72 ? '72h Ad Window: ' : '24h Window: '}
-                        {remainingHoursLabel(activeConv.wa_window_expires_at)}
-                      </span>
-                    )}
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                    {(['all', 'whatsapp', 'email', 'voice'] as const).map((tab) => {
+                      const count =
+                        tab === 'all'
+                          ? detail.messages.length
+                          : detail.messages.filter((m) => m.channel === tab).length;
+                      if (tab !== 'all' && count === 0) return null;
+                      return (
+                        <button
+                          key={tab}
+                          onClick={() => setTimelineFilter(tab)}
+                          className={`rounded px-1.5 py-0.5 font-mono uppercase transition-colors ${
+                            timelineFilter === tab
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                              : 'bg-stone-900 text-stone-400 border border-stone-800 hover:text-stone-200'
+                          }`}
+                        >
+                          {tab === 'voice' ? 'Calls' : tab} ({count})
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 
-                {/* Take Over / Hand Back / Close Controls */}
                 <div className="flex items-center gap-1.5">
-                  {activeConv.status !== 'human_handover' && (
+                  {!detail.customer.needs_human && (
                     <Button
                       size="sm"
                       variant="outline"
                       disabled={updatingStatus}
-                      onClick={() => handleStatusChange('human_handover')}
+                      onClick={() => handleBulkStatusChange('human_handover')}
                       className="h-7 text-[11px] border-red-500/40 text-red-300 hover:bg-red-500/10"
                     >
                       <UserCheck className="mr-1 h-3 w-3" /> Take Over
                     </Button>
                   )}
-                  {activeConv.status !== 'ai_active' && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={updatingStatus}
-                      onClick={() => handleStatusChange('ai_active')}
-                      className="h-7 text-[11px] border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10"
-                    >
-                      <Bot className="mr-1 h-3 w-3" /> Hand to AI
-                    </Button>
-                  )}
-                  {activeConv.status !== 'closed' && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={updatingStatus}
-                      onClick={() => handleStatusChange('closed')}
-                      className="h-7 text-[11px] border-stone-700 text-stone-300 hover:bg-stone-800"
-                    >
-                      <CheckCircle2 className="mr-1 h-3 w-3" /> Close
-                    </Button>
-                  )}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={updatingStatus}
+                    onClick={() => handleBulkStatusChange('ai_active')}
+                    className="h-7 text-[11px] border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10"
+                  >
+                    <Bot className="mr-1 h-3 w-3" /> Hand to AI
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={updatingStatus}
+                    onClick={() => handleBulkStatusChange('closed')}
+                    className="h-7 text-[11px] border-stone-700 text-stone-300 hover:bg-stone-800"
+                  >
+                    <CheckCircle2 className="mr-1 h-3 w-3" /> Close
+                  </Button>
                 </div>
               </div>
 
@@ -550,121 +646,175 @@ function InboxContent() {
                 </div>
               )}
 
-              {/* Handover / Ad Context Banners */}
-              <div className="flex-1 overflow-y-auto p-3 space-y-3">
-                {activeConv.handover_reason && (
+              {/* Merged Timeline */}
+              <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+                {detail.customer.handover_reason && (
                   <div className="rounded-md border border-red-500/30 bg-red-500/10 p-2.5 text-xs text-red-200 flex items-start gap-2">
                     <AlertTriangle className="h-4 w-4 text-red-400 shrink-0 mt-0.5" />
                     <div>
                       <div className="font-semibold text-red-300">Handover Reason</div>
-                      <div>{activeConv.handover_reason}</div>
+                      <div>{detail.customer.handover_reason}</div>
                     </div>
                   </div>
                 )}
 
-                {activeConv.entry_context && (activeConv.entry_context.headline || activeConv.entry_context.source_id) && (
-                  <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-100 flex items-start gap-2">
-                    <Megaphone className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <div className="font-semibold text-amber-300">
-                        Entry Context · {activeConv.entry_context.source_type || 'ad'}
-                        {activeConv.entry_context.source_id ? ` (#${activeConv.entry_context.source_id})` : ''}
+                {detail.customer.entry_context &&
+                  (detail.customer.entry_context.headline || detail.customer.entry_context.source_id) && (
+                    <div className="rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-100 flex items-start gap-2">
+                      <Megaphone className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-semibold text-amber-300">
+                          Entry Context · {detail.customer.entry_context.source_type || 'ad'}
+                        </div>
+                        {detail.customer.entry_context.headline && <div>{detail.customer.entry_context.headline}</div>}
                       </div>
-                      {activeConv.entry_context.headline && (
-                        <div className="font-medium">{activeConv.entry_context.headline}</div>
-                      )}
-                      {activeConv.entry_context.body && (
-                        <div className="text-amber-200/80">{activeConv.entry_context.body}</div>
-                      )}
                     </div>
-                  </div>
-                )}
+                  )}
 
                 {loadingDetail ? (
-                  <div className="text-center text-xs text-stone-500 py-8">Loading thread...</div>
+                  <div className="text-center text-xs text-stone-500 py-8">Loading timeline...</div>
                 ) : (
-                  detail?.messages.map((m) => {
+                  visibleMessages.map((m, idx) => {
+                    const prev = idx > 0 ? visibleMessages[idx - 1] : null;
+                    const channelSwitched = !prev || prev.channel !== m.channel;
                     const isInbound = m.direction === 'inbound';
                     const isHuman = m.role === 'human';
+
                     return (
-                      <div
-                        key={m.id}
-                        className={`flex flex-col ${isInbound ? 'items-start' : 'items-end'}`}
-                      >
-                        <div className="flex items-center gap-1.5 mb-0.5 text-[10px] text-stone-500">
-                          {isInbound ? (
-                            <span>Customer</span>
-                          ) : isHuman ? (
-                            <span className="text-amber-400 font-semibold">
-                              Human{m.metadata?.sent_by_email ? ` · ${m.metadata.sent_by_email.split('@')[0]}` : ''}
+                      <React.Fragment key={m.id}>
+                        {channelSwitched && (
+                          <div className="flex items-center gap-2 py-1">
+                            <div className="flex-1 h-px bg-stone-800" />
+                            <span className="inline-flex items-center gap-1 rounded-full border border-stone-800 bg-stone-950 px-2.5 py-0.5 text-[10px] font-mono uppercase text-stone-400">
+                              <ChannelIcon channel={m.channel} className="h-3 w-3" />
+                              {m.channel === 'email' && m.metadata?.subject
+                                ? `Email · ${m.metadata.subject}`
+                                : m.channel === 'voice'
+                                ? 'Call Transcript'
+                                : m.channel}
                             </span>
-                          ) : (
-                            <span className="text-emerald-400 font-semibold flex items-center gap-0.5">
-                              <Sparkles className="h-2.5 w-2.5" /> AI Concierge
-                            </span>
-                          )}
-                          <span>· {formatClock(m.created_at)}</span>
-                        </div>
-
-                        <div
-                          className={`max-w-[85%] rounded-lg px-3 py-2 text-xs whitespace-pre-wrap break-words leading-relaxed ${
-                            isInbound
-                              ? 'bg-stone-800 text-stone-100'
-                              : isHuman
-                              ? 'bg-amber-500/20 border border-amber-500/40 text-amber-50'
-                              : 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-50'
-                          }`}
-                        >
-                          {m.body || ''}
-                        </div>
-
-                        {Array.isArray(m.tool_calls) && m.tool_calls.length > 0 && (
-                          <div className="mt-1 flex flex-wrap gap-1 justify-end">
-                            {m.tool_calls.map((tc, i) => (
-                              <span
-                                key={`${m.id}-tc-${i}`}
-                                className={`rounded px-1.5 py-0.5 text-[9px] font-mono ${
-                                  tc.ok
-                                    ? 'bg-stone-800/80 text-stone-300 border border-stone-700'
-                                    : 'bg-red-500/15 text-red-300 border border-red-500/30'
-                                }`}
-                              >
-                                {tc.name} {tc.ok ? '✓' : '✗'}
-                              </span>
-                            ))}
+                            <div className="flex-1 h-px bg-stone-800" />
                           </div>
                         )}
-                      </div>
+
+                        <div className={`flex flex-col ${isInbound ? 'items-start' : 'items-end'}`}>
+                          <div className="flex items-center gap-1.5 mb-0.5 text-[10px] text-stone-500">
+                            {isInbound ? (
+                              <span>Customer</span>
+                            ) : isHuman ? (
+                              <span className="text-amber-400 font-semibold">
+                                {m.metadata?.sent_by_name || m.metadata?.sent_by_email?.split('@')[0] || 'Human'}
+                              </span>
+                            ) : (
+                              <span className="text-emerald-400 font-semibold flex items-center gap-0.5">
+                                <Sparkles className="h-2.5 w-2.5" /> AI Concierge
+                              </span>
+                            )}
+                            <span>· {formatClock(m.created_at)}</span>
+                          </div>
+
+                          <div
+                            className={`max-w-[85%] rounded-lg px-3 py-2 text-xs whitespace-pre-wrap break-words leading-relaxed ${
+                              isInbound
+                                ? 'bg-stone-800 text-stone-100'
+                                : isHuman
+                                ? 'bg-amber-500/20 border border-amber-500/40 text-amber-50'
+                                : 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-50'
+                            }`}
+                          >
+                            {m.body || ''}
+                          </div>
+
+                          {Array.isArray(m.tool_calls) && m.tool_calls.length > 0 && (
+                            <div className="mt-1 flex flex-wrap gap-1 justify-end">
+                              {m.tool_calls.map((tc, i) => (
+                                <span
+                                  key={`${m.id}-tc-${i}`}
+                                  className={`rounded px-1.5 py-0.5 text-[9px] font-mono ${
+                                    tc.ok
+                                      ? 'bg-stone-800/80 text-stone-300 border border-stone-700'
+                                      : 'bg-red-500/15 text-red-300 border border-red-500/30'
+                                  }`}
+                                >
+                                  {tc.name} {tc.ok ? '✓' : '✗'}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </React.Fragment>
                     );
                   })
                 )}
                 <div ref={bottomRef} />
               </div>
 
-              {/* Composer */}
-              <form onSubmit={handleSendReply} className="p-2.5 border-t border-stone-800 bg-stone-950/50 shrink-0">
-                {isVoice ? (
-                  <div className="text-xs text-stone-400 flex items-center justify-between gap-2">
-                    <span>Voice call transcripts are read-only.</span>
-                    <a
-                      href={`https://wa.me/${activeConv.external_address.replace(/[^0-9]/g, '')}`}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-amber-400 hover:underline inline-flex items-center gap-1"
-                    >
-                      Follow up on WhatsApp <ExternalLink className="h-3 w-3" />
-                    </a>
+              {/* Smart Multi-Channel Composer */}
+              <form onSubmit={handleSendReply} className="p-2.5 border-t border-stone-800 bg-stone-950/60 shrink-0 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-stone-500">Reply via:</span>
+                    {(['whatsapp', 'email'] as const).map((ch) => {
+                      const target = detail.reply_targets[ch];
+                      if (!target) return null;
+                      return (
+                        <button
+                          key={ch}
+                          type="button"
+                          onClick={() => setReplyChannel(ch)}
+                          className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono uppercase transition-colors ${
+                            replyChannel === ch
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                              : 'bg-stone-900 text-stone-400 border border-stone-800 hover:text-stone-200'
+                          }`}
+                        >
+                          <ChannelIcon channel={ch} className="h-3 w-3" />
+                          {ch === 'whatsapp' ? 'WhatsApp' : 'Email'}
+                        </button>
+                      );
+                    })}
+
+                    {activeReplyTarget?.channel === 'whatsapp' && (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono ${
+                          waExpired
+                            ? 'bg-amber-500/15 text-amber-300'
+                            : 'bg-stone-900 text-stone-400'
+                        }`}
+                      >
+                        <Clock className="h-3 w-3" />
+                        {remainingHoursLabel(activeReplyTarget.wa_window_expires_at)}
+                      </span>
+                    )}
+                  </div>
+
+                  <label className="inline-flex items-center gap-1.5 text-stone-400 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={signWithName}
+                      onChange={(e) => setSignWithName(e.target.checked)}
+                      className="rounded border-stone-700 bg-stone-900 accent-amber-500"
+                    />
+                    <span>Sign as <strong className="text-stone-200">{detail.operator_display_name}</strong></span>
+                  </label>
+                </div>
+
+                {isVoiceTarget ? (
+                  <div className="text-xs text-stone-400">
+                    Voice call transcripts are read-only. Switch to WhatsApp or Email above if available.
                   </div>
                 ) : waExpired ? (
                   <div className="text-xs text-amber-300 flex items-center justify-between gap-2">
-                    <span>WhatsApp freeform window expired. Use an approved template or wait for a new inbound message.</span>
+                    <span>
+                      WhatsApp freeform window expired — switch to <strong>Email</strong> above or wait for a new inbound message.
+                    </span>
                     <a
-                      href={`https://wa.me/${activeConv.external_address.replace(/[^0-9]/g, '')}`}
+                      href={`https://wa.me/${activeReplyTarget.external_address.replace(/[^0-9]/g, '')}`}
                       target="_blank"
                       rel="noreferrer"
-                      className="text-amber-400 underline shrink-0"
+                      className="underline shrink-0"
                     >
-                      Open wa.me
+                      wa.me
                     </a>
                   </div>
                 ) : (
@@ -679,9 +829,9 @@ function InboxContent() {
                       }}
                       rows={2}
                       placeholder={
-                        activeConv.channel === 'email'
-                          ? 'Type email reply (pauses AI)...'
-                          : 'Type WhatsApp reply (pauses AI)...'
+                        activeReplyTarget?.channel === 'email'
+                          ? `Reply to ${activeReplyTarget.external_address} from letstalk@dissafyt.com...`
+                          : `Reply to +${activeReplyTarget?.external_address} on WhatsApp...`
                       }
                       className="flex-1 resize-none rounded-md border border-stone-800 bg-stone-900 px-3 py-2 text-xs text-stone-100 placeholder:text-stone-500 focus:outline-none focus:ring-1 focus:ring-amber-500"
                     />
@@ -700,48 +850,50 @@ function InboxContent() {
           )}
         </div>
 
-        {/* Right Context Panel (Customer 360) */}
+        {/* Right Panel — Customer 360 */}
         <div className="hidden lg:flex lg:col-span-3 flex-col min-h-0 rounded-lg border border-stone-800 bg-stone-900/50 overflow-y-auto p-3 space-y-4">
-          {!activeConv ? (
+          {!detail?.customer ? (
             <div className="text-xs text-stone-500 py-8 text-center">Customer context appears here.</div>
           ) : (
             <>
               <div>
-                <h3 className="text-[11px] font-mono uppercase tracking-wider text-stone-500 mb-2">Customer</h3>
-                <div className="text-sm font-bold text-white">
-                  {activeConv.profile?.full_name || 'Guest / Unlinked'}
-                </div>
-                <div className="text-xs text-stone-400 font-mono break-all mt-0.5">
-                  {activeConv.profile?.email || activeConv.external_address}
-                </div>
-                {activeConv.profile?.phone && (
-                  <div className="text-xs text-stone-400 font-mono">{activeConv.profile.phone}</div>
+                <h3 className="text-[11px] font-mono uppercase tracking-wider text-stone-500 mb-2">Customer 360°</h3>
+                <div className="text-sm font-bold text-white">{detail.customer.display_name}</div>
+                {detail.customer.profile?.email && (
+                  <div className="text-xs text-stone-400 font-mono break-all mt-0.5">
+                    {detail.customer.profile.email}
+                  </div>
+                )}
+                {(detail.customer.profile?.phone || detail.reply_targets.whatsapp?.external_address) && (
+                  <div className="text-xs text-stone-400 font-mono">
+                    +{detail.customer.profile?.phone || detail.reply_targets.whatsapp?.external_address}
+                  </div>
                 )}
 
                 <div className="mt-2 flex flex-wrap gap-1.5 text-[10px]">
                   <span
                     className={`rounded px-1.5 py-0.5 border ${
-                      activeConv.profile?.email_verified_at
+                      detail.customer.profile?.email_verified_at
                         ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
                         : 'bg-stone-800 text-stone-500 border-stone-700'
                     }`}
                   >
-                    Email {activeConv.profile?.email_verified_at ? '✓' : 'unverified'}
+                    Email {detail.customer.profile?.email_verified_at ? '✓' : 'unverified'}
                   </span>
                   <span
                     className={`rounded px-1.5 py-0.5 border ${
-                      activeConv.profile?.phone_verified_at
+                      detail.customer.profile?.phone_verified_at
                         ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
                         : 'bg-stone-800 text-stone-500 border-stone-700'
                     }`}
                   >
-                    WhatsApp {activeConv.profile?.phone_verified_at ? '✓' : 'unverified'}
+                    WhatsApp {detail.customer.profile?.phone_verified_at ? '✓' : 'unverified'}
                   </span>
                 </div>
 
-                {(activeConv.channel === 'whatsapp' || activeConv.profile?.phone) && (
+                {(detail.customer.profile?.phone || detail.reply_targets.whatsapp?.external_address) && (
                   <a
-                    href={`https://wa.me/${(activeConv.profile?.phone || activeConv.external_address).replace(/[^0-9]/g, '')}`}
+                    href={`https://wa.me/${(detail.customer.profile?.phone || detail.reply_targets.whatsapp?.external_address).replace(/[^0-9]/g, '')}`}
                     target="_blank"
                     rel="noreferrer"
                     className="mt-2 inline-flex items-center gap-1 text-[11px] text-amber-400 hover:underline"
@@ -751,12 +903,11 @@ function InboxContent() {
                 )}
               </div>
 
-              {/* Annual Cut Pass */}
               <div className="border-t border-stone-800 pt-3">
                 <h3 className="text-[11px] font-mono uppercase tracking-wider text-stone-500 mb-1.5 flex items-center gap-1">
                   <Award className="h-3 w-3 text-amber-500" /> Annual Cut Pass
                 </h3>
-                {detail?.customer_context?.annual_pass?.hasActivePass ? (
+                {detail.customer_context?.annual_pass?.hasActivePass ? (
                   <div className="rounded border border-amber-500/30 bg-amber-500/10 p-2 text-xs text-amber-200">
                     Active · {detail.customer_context.annual_pass.remainingDiscountedItems ?? 0} discounted apparel piece(s) left
                   </div>
@@ -765,21 +916,22 @@ function InboxContent() {
                 )}
               </div>
 
-              {/* Recent Bookings */}
               <div className="border-t border-stone-800 pt-3">
                 <h3 className="text-[11px] font-mono uppercase tracking-wider text-stone-500 mb-1.5 flex items-center gap-1">
-                  <Scissors className="h-3 w-3 text-amber-500" /> Bookings ({detail?.customer_context?.bookings?.length || 0})
+                  <Scissors className="h-3 w-3 text-amber-500" /> Bookings ({detail.customer_context?.bookings?.length || 0})
                 </h3>
                 <div className="space-y-1.5">
-                  {(detail?.customer_context?.bookings || []).length === 0 ? (
+                  {(detail.customer_context?.bookings || []).length === 0 ? (
                     <div className="text-xs text-stone-500">None yet.</div>
                   ) : (
-                    detail?.customer_context.bookings.map((b: any) => (
+                    detail.customer_context.bookings.map((b: any) => (
                       <div key={b.id} className="rounded border border-stone-800 bg-stone-950/60 p-2 text-[11px]">
                         <div className="font-medium text-stone-200">{b.service?.name || 'Appointment'}</div>
                         <div className="text-stone-500">{formatClock(b.start_time)}</div>
                         <div className="flex justify-between mt-0.5 text-[10px]">
-                          <span className="uppercase font-mono text-stone-400">{b.status} · {b.payment_status}</span>
+                          <span className="uppercase font-mono text-stone-400">
+                            {b.status} · {b.payment_status}
+                          </span>
                           <span className="text-amber-400 font-mono">R {Number(b.total_amount || 0).toFixed(0)}</span>
                         </div>
                       </div>
@@ -788,16 +940,15 @@ function InboxContent() {
                 </div>
               </div>
 
-              {/* Recent Orders */}
               <div className="border-t border-stone-800 pt-3">
                 <h3 className="text-[11px] font-mono uppercase tracking-wider text-stone-500 mb-1.5 flex items-center gap-1">
-                  <ShoppingBag className="h-3 w-3 text-amber-500" /> Streetwear Orders ({detail?.customer_context?.orders?.length || 0})
+                  <ShoppingBag className="h-3 w-3 text-amber-500" /> Streetwear Orders ({detail.customer_context?.orders?.length || 0})
                 </h3>
                 <div className="space-y-1.5">
-                  {(detail?.customer_context?.orders || []).length === 0 ? (
+                  {(detail.customer_context?.orders || []).length === 0 ? (
                     <div className="text-xs text-stone-500">None yet.</div>
                   ) : (
-                    detail?.customer_context.orders.map((o: any) => (
+                    detail.customer_context.orders.map((o: any) => (
                       <div key={o.id} className="rounded border border-stone-800 bg-stone-950/60 p-2 text-[11px]">
                         <div className="flex justify-between">
                           <span className="font-mono text-stone-200">#{o.order_number || o.id.slice(0, 6)}</span>

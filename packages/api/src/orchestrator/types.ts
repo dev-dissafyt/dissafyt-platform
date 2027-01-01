@@ -34,6 +34,7 @@ export interface InboundEnvelope {
   threadRef?: string | null; // Email Message-ID or Voice Call SID
   text: string;
   entryContext?: InboundEntryContext | null;
+  skipInboundLog?: boolean;
   metadata?: Record<string, any>;
 }
 

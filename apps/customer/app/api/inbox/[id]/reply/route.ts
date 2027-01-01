@@ -34,10 +34,20 @@ export async function POST(
 
   try {
     const body = await request.json();
-    const replyText = String(body.text || '').trim();
-    if (!replyText) {
+    const rawReplyText = String(body.text || '').trim();
+    const signWithName = body.signWithName !== false;
+    if (!rawReplyText) {
       return NextResponse.json({ error: 'Reply text cannot be empty.' }, { status: 400 });
     }
+
+    // Resolve human operator's real display name (falls back to email handle)
+    const { data: opProfile } = await admin
+      .from('profiles')
+      .select('full_name')
+      .eq('id', auth.userId)
+      .maybeSingle();
+    const senderDisplayName =
+      opProfile?.full_name?.trim() || auth.email.split('@')[0];
 
     const { data: conversation, error: convErr } = await admin
       .from('conversations')
@@ -57,6 +67,13 @@ export async function POST(
     }
 
     let externalMessageId: string | null = null;
+
+    const formattedReply =
+      signWithName
+        ? conversation.channel === 'whatsapp'
+          ? `*${senderDisplayName}:*\n${rawReplyText}`
+          : `${rawReplyText}\n\n— ${senderDisplayName}, Dissafyt Team`
+        : rawReplyText;
 
     if (conversation.channel === 'whatsapp') {
       // Check Meta freeform session window (24h standard, 72h for Click-to-WhatsApp Ad referrals)
@@ -80,7 +97,7 @@ export async function POST(
         );
       }
 
-      const sendRes = await WhatsAppService.sendTextMessage(conversation.external_address, replyText);
+      const sendRes = await WhatsAppService.sendTextMessage(conversation.external_address, formattedReply);
       if (!sendRes.success) {
         return NextResponse.json(
           { error: sendRes.error || 'WhatsApp failed to deliver reply.' },
@@ -100,16 +117,16 @@ export async function POST(
 
       const origSubject = String((lastInboundEmail?.metadata as any)?.subject || 'Dissafyt Concierge');
       const replySubject = origSubject.toLowerCase().startsWith('re:') ? origSubject : `Re: ${origSubject}`;
-      const safeHtml = escapeHtml(replyText)
+      const safeHtml = escapeHtml(formattedReply)
         .replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" style="color:#ff5500;text-decoration:underline;">$1</a>')
         .replace(/\n/g, '<br/>');
 
       const emailRes = await EmailService.send({
-        from: EmailService.SUPPORT_FROM,
+        from: `${senderDisplayName} — Dissafyt <letstalk@dissafyt.com>`,
         replyTo: 'letstalk@dissafyt.com',
         to: conversation.external_address,
         subject: replySubject,
-        text: replyText,
+        text: formattedReply,
         html: `
           <div style="background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:28px;border-radius:12px;max-width:600px;margin:0 auto;">
             <p style="letter-spacing:0.18em;font-size:11px;color:#ff5500;font-weight:700;margin:0 0 16px;">DISSAFYT // TEAM REPLY</p>
@@ -137,9 +154,10 @@ export async function POST(
         direction: 'outbound',
         channel: conversation.channel,
         role: 'human',
-        body: replyText,
+        body: formattedReply,
         metadata: {
           sent_by_email: auth.email,
+          sent_by_name: senderDisplayName,
           sent_by_user_id: auth.userId,
           ...(externalMessageId ? { external_message_id: externalMessageId } : {}),
         },
@@ -173,7 +191,8 @@ export async function POST(
       changes: {
         channel: conversation.channel,
         to: conversation.external_address,
-        length: replyText.length,
+        length: formattedReply.length,
+        sent_by_name: senderDisplayName,
       },
     }).catch(() => {});
 
