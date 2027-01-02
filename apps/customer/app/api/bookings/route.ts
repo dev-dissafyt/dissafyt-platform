@@ -183,6 +183,45 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: result.error || 'Failed to update booking status' }, { status: 400 });
     }
 
+    // Trigger assigned barber alert when admin manually confirms or marks a booking paid
+    if (status === 'confirmed' || payment_status === 'paid_online' || payment_status === 'paid_in_chair') {
+      try {
+        const admin = getSupabaseAdminClient();
+        const { data: bk } = await admin
+          .from('bookings')
+          .select('id, staff_id, location_id, start_time, total_amount, payment_status, is_subscription_covered, notes, service:services(name), customer:profiles(full_name, phone)')
+          .eq('id', id)
+          .maybeSingle();
+
+        if (bk) {
+          const rawCust: any = (bk as any).customer;
+          const cust = Array.isArray(rawCust) ? rawCust[0] : rawCust;
+          const rawSvc: any = (bk as any).service;
+          const svc = Array.isArray(rawSvc) ? rawSvc[0] : rawSvc;
+          let clientPhone = cust?.phone || null;
+          if (!clientPhone && (bk as any).notes) {
+            const match = String((bk as any).notes).match(/(?:27|0)\d{9}/);
+            if (match) clientPhone = match[0];
+          }
+
+          await BarbershopService.notifyAssignedBarberOfBooking({
+            bookingId: bk.id,
+            staffId: bk.staff_id || null,
+            locationId: bk.location_id || 'loc-cpt-flagship',
+            customerName: cust?.full_name || 'Client',
+            customerPhone: clientPhone,
+            serviceName: svc?.name || 'Studio Haircut',
+            startTime: bk.start_time,
+            totalAmount: Number(bk.total_amount || 0),
+            paymentStatus: payment_status || bk.payment_status || 'confirmed',
+            isSubscriptionCovered: Boolean(bk.is_subscription_covered),
+          });
+        }
+      } catch (err) {
+        console.warn('[Bookings PATCH] Barber notification warning:', err);
+      }
+    }
+
     return NextResponse.json({ success: true });
   } catch (error: any) {
     return NextResponse.json({ error: error?.message || 'Internal error' }, { status: 500 });
