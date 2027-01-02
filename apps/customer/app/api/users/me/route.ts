@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { AuthService, UserService } from '@dissafyt/api';
+import { AuthService, UserService, VerificationService } from '@dissafyt/api';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -28,6 +28,13 @@ export async function GET(request: NextRequest) {
   }
 
   const profile = await UserService.getUserProfile(authCtx.userId);
+  // Stitch any earlier guest WhatsApp / Email conversations into this authenticated profile
+  VerificationService.backfillConversationLinks(
+    authCtx.userId,
+    authCtx.email,
+    (profile as any)?.phone || null
+  ).catch(() => {});
+
   if (!profile) {
     // If profile table has not synced yet, return basic auth identity
     return NextResponse.json({
