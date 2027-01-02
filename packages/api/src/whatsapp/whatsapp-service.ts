@@ -847,6 +847,48 @@ export class WhatsAppService {
   }
 
   /**
+   * Notifies the assigned barber (or branch staff) when a booking is confirmed.
+   * Supports optional approved Meta utility template via WHATSAPP_TPL_BARBER_NEW_BOOKING
+   * so alerts deliver even outside Meta's 24-hour freeform session window.
+   */
+  static async sendBarberNewBookingAlert(
+    to: string,
+    booking: {
+      id: string;
+      barberName: string;
+      locationName: string;
+      customerName: string;
+      customerPhone?: string | null;
+      serviceName: string;
+      dateTimeFormatted: string;
+      amount: number;
+      paymentLabel: string;
+    }
+  ): Promise<WhatsAppSendResult> {
+    const clientLine = booking.customerPhone
+      ? `${booking.customerName} (+${booking.customerPhone.replace(/[^0-9]/g, '')})`
+      : booking.customerName;
+    const body = [
+      `🔔 *NEW CONFIRMED BOOKING — ${booking.locationName.toUpperCase()}*`,
+      ``,
+      `Hi *${booking.barberName}*, you have a new confirmed appointment:`,
+      ``,
+      `• *Ref:* \`${booking.id.slice(0, 8)}\``,
+      `• *Client:* ${clientLine}`,
+      `• *Service:* ${booking.serviceName}`,
+      `• *When:* ${booking.dateTimeFormatted}`,
+      `• *Payment:* ${booking.paymentLabel} (R ${booking.amount.toFixed(2)})`,
+    ].join('\n');
+
+    return this.sendWithTemplateFallback(
+      to,
+      process.env.WHATSAPP_TPL_BARBER_NEW_BOOKING,
+      [booking.locationName, booking.customerName, booking.serviceName, booking.dateTimeFormatted, booking.paymentLabel],
+      () => this.sendTextMessage(to, body)
+    );
+  }
+
+  /**
    * Sends an automated 2-hour pre-appointment reminder WhatsApp message.
    */
   static async sendBookingReminder(

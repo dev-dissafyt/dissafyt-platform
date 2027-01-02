@@ -1505,12 +1505,206 @@ export class BarbershopService {
             directionsUrl: locMapsUrl,
           }).catch((waErr) => console.warn('[BarbershopService] WhatsApp confirmation warning:', waErr));
         }
+
+        // Notify assigned barber (or all active barbers at that branch, e.g. Rowan at Belmont Park)
+        await BarbershopService.notifyAssignedBarberOfBooking({
+          bookingId: bookingResult.id,
+          staffId: bookingResult.staff_id || assignedStaffId || null,
+          locationId: resolvedLocationId,
+          locationName: locName,
+          customerName: customerProfile?.full_name || 'Client',
+          customerPhone: clientPhone || null,
+          serviceName: serviceItem?.name || 'Studio Haircut',
+          startTime: bookingResult.start_time,
+          totalAmount: Number(bookingResult.total_amount || 0),
+          paymentStatus: bookingResult.payment_status || 'confirmed',
+          isSubscriptionCovered: Boolean(bookingResult.is_subscription_covered),
+        }).catch((err) => console.warn('[BarbershopService] Barber alert warning:', err));
       }
     } catch (mailErr) {
       console.warn('[BarbershopService] Warning: Failed to send booking confirmation email:', mailErr);
     }
 
     return { success: true, booking: bookingResult };
+  }
+
+  /**
+   * Notifies the assigned barber (or falls back to all active staff assigned to the booking's location,
+   * e.g. Rowan at Ace of Fyt - Belmont Park) via WhatsApp and Email (if linked).
+   * Deduplicated per bookingId via audit_logs so PayFast ITN retries never spam staff.
+   */
+  static async notifyAssignedBarberOfBooking(params: {
+    bookingId: string;
+    staffId?: string | null;
+    locationId: string;
+    locationName?: string | null;
+    customerName: string;
+    customerPhone?: string | null;
+    serviceName: string;
+    startTime: string;
+    totalAmount: number;
+    paymentStatus?: string | null;
+    isSubscriptionCovered?: boolean;
+  }): Promise<{ notified: number; skipped?: boolean }> {
+    const admin = getSupabaseAdminClient();
+
+    // Idempotency guard: never notify twice for the same booking confirmation
+    const { data: existingLog } = await admin
+      .from('audit_logs')
+      .select('id')
+      .eq('action', 'barber.booking_notified')
+      .eq('entity_id', params.bookingId)
+      .limit(1)
+      .maybeSingle();
+
+    if (existingLog) {
+      return { notified: 0, skipped: true };
+    }
+
+    // Resolve location name
+    let locationName = params.locationName || '';
+    if (!locationName && params.locationId) {
+      const { data: locRow } = await admin
+        .from('locations')
+        .select('name')
+        .eq('id', params.locationId)
+        .maybeSingle();
+      locationName = locRow?.name || 'Dissafyt Studio';
+    }
+
+    // Resolve recipient barber(s): prefer assigned staff_id; fallback to all active staff assigned to location_id
+    let recipients: Array<{ id: string; display_name: string; phone: string | null; profile_email: string | null }> = [];
+    if (params.staffId) {
+      const { data: assigned } = await admin
+        .from('staff')
+        .select('id, display_name, phone, is_active, profile:profiles!staff_user_id_fkey(email)')
+        .eq('id', params.staffId)
+        .maybeSingle();
+      if (assigned && (assigned as any).is_active !== false) {
+        const rawProf: any = (assigned as any).profile;
+        const email = Array.isArray(rawProf) ? rawProf[0]?.email : rawProf?.email;
+        recipients.push({
+          id: (assigned as any).id,
+          display_name: (assigned as any).display_name || 'Barber',
+          phone: (assigned as any).phone || null,
+          profile_email: email || null,
+        });
+      }
+    }
+
+    if (recipients.length === 0 || recipients.every((r) => !r.phone && !r.profile_email)) {
+      const { data: branchStaff } = await admin
+        .from('staff')
+        .select('id, display_name, phone, is_active, profile:profiles!staff_user_id_fkey(email)')
+        .eq('location_id', params.locationId)
+        .eq('is_active', true);
+
+      recipients = (branchStaff || []).map((st: any) => {
+        const rawProf: any = st.profile;
+        const email = Array.isArray(rawProf) ? rawProf[0]?.email : rawProf?.email;
+        return {
+          id: st.id,
+          display_name: st.display_name || 'Barber',
+          phone: st.phone || null,
+          profile_email: email || null,
+        };
+      });
+    }
+
+    if (recipients.length === 0) {
+      return { notified: 0 };
+    }
+
+    const dateTimeFormatted = `${new Date(params.startTime).toLocaleString('en-ZA', {
+      timeZone: SAST_TIMEZONE,
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })} SAST`;
+
+    const paymentLabel = params.isSubscriptionCovered || params.totalAmount === 0
+      ? '💎 Membership / Cut Pass'
+      : params.paymentStatus === 'paid_online'
+        ? '✅ Paid Online (PayFast)'
+        : params.paymentStatus === 'paid_in_chair'
+          ? '✅ Paid in Chair'
+          : '💵 Pay at Chair';
+
+    const results: Array<{ staff: string; wa_ok: boolean; wa_error?: string; email_ok: boolean }> = [];
+    let notified = 0;
+
+    for (const r of recipients) {
+      let waOk = false;
+      let waError: string | undefined;
+      let emailOk = false;
+
+      if (r.phone) {
+        const waRes = await WhatsAppService.sendBarberNewBookingAlert(r.phone, {
+          id: params.bookingId,
+          barberName: r.display_name,
+          locationName,
+          customerName: params.customerName,
+          customerPhone: params.customerPhone,
+          serviceName: params.serviceName,
+          dateTimeFormatted,
+          amount: params.totalAmount,
+          paymentLabel,
+        }).catch((e: any) => ({ success: false, error: e?.message || 'send_failed' }));
+        waOk = Boolean(waRes?.success);
+        if (!waOk) waError = waRes?.error;
+      }
+
+      if (r.profile_email) {
+        const mailRes = await EmailService.send({
+          to: r.profile_email,
+          subject: `New Confirmed Booking — ${locationName} (${dateTimeFormatted})`,
+          text: [
+            `Hi ${r.display_name},`,
+            ``,
+            `New confirmed booking at ${locationName}:`,
+            `Ref: ${params.bookingId.slice(0, 8)}`,
+            `Client: ${params.customerName}${params.customerPhone ? ` (+${params.customerPhone.replace(/[^0-9]/g, '')})` : ''}`,
+            `Service: ${params.serviceName}`,
+            `When: ${dateTimeFormatted}`,
+            `Payment: ${paymentLabel} (R ${params.totalAmount.toFixed(2)})`,
+          ].join('\n'),
+          html: `<div style="background:#09090b;color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:24px;border-radius:12px;max-width:560px;margin:0 auto;">
+            <p style="color:#ff5500;font-size:11px;font-weight:700;letter-spacing:0.16em;margin:0 0 12px;">NEW BOOKING // ${locationName.toUpperCase()}</p>
+            <p style="margin:0 0 14px;font-size:14px;">Hi <strong>${r.display_name}</strong>, you have a new confirmed appointment:</p>
+            <ul style="font-size:13px;line-height:1.8;color:#e4e4e7;padding-left:18px;margin:0;">
+              <li><strong>Ref:</strong> ${params.bookingId.slice(0, 8)}</li>
+              <li><strong>Client:</strong> ${params.customerName}${params.customerPhone ? ` (+${params.customerPhone.replace(/[^0-9]/g, '')})` : ''}</li>
+              <li><strong>Service:</strong> ${params.serviceName}</li>
+              <li><strong>When:</strong> ${dateTimeFormatted}</li>
+              <li><strong>Payment:</strong> ${paymentLabel} (R ${params.totalAmount.toFixed(2)})</li>
+            </ul>
+          </div>`,
+        }).catch(() => ({ success: false }));
+        emailOk = Boolean(mailRes?.success);
+      }
+
+      if (waOk || emailOk) notified += 1;
+      results.push({ staff: r.display_name, wa_ok: waOk, ...(waError ? { wa_error: waError } : {}), email_ok: emailOk });
+    }
+
+    await AuditService.recordLog({
+      actor_email: 'system@bookings.dissafyt.com',
+      actor_role: 'system',
+      action: 'barber.booking_notified',
+      entity_type: 'booking',
+      entity_id: params.bookingId,
+      entity_name: `${locationName} (${params.serviceName})`,
+      changes: {
+        location_id: params.locationId,
+        location_name: locationName,
+        results,
+      },
+    }).catch(() => {});
+
+    return { notified };
   }
 
   /**

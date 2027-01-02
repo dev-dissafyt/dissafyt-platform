@@ -3,6 +3,7 @@ import { getSupabaseAdminClient, Payment } from '@dissafyt/database';
 import { OrderService, GUEST_USER_ID } from './order-service';
 import { AuditService } from '../audit/audit-service';
 import { WhatsAppService } from '../whatsapp/whatsapp-service';
+import { BarbershopService } from '../barbershop/barbershop-service';
 
 export interface PayfastNotifyPayload {
   m_payment_id?: string;
@@ -494,6 +495,20 @@ export class PayfastService {
                       directionsUrl: locRow?.google_maps_url || undefined,
                     });
                   }
+
+                  // Notify the assigned barber / branch staff (e.g. Rowan at Belmont Park)
+                  const notifyLocId = (updatedBooking as any).location_id || (updatedBooking as any).staff?.location_id || 'loc-cpt-flagship';
+                  await BarbershopService.notifyAssignedBarberOfBooking({
+                    bookingId: orderId,
+                    staffId: (updatedBooking as any).staff_id || null,
+                    locationId: notifyLocId,
+                    customerName: (updatedBooking as any)?.customer?.full_name || payload.name_first || 'Client',
+                    customerPhone: clientPhone || null,
+                    serviceName: (updatedBooking as any)?.service?.name || 'Classic Haircut',
+                    startTime: updatedBooking.start_time,
+                    totalAmount: amount,
+                    paymentStatus: 'paid_online',
+                  });
                 } catch (waErr) {
                   console.warn('Booking WhatsApp confirmation warning:', waErr);
                 }
