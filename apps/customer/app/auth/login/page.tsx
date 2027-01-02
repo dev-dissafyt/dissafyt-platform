@@ -8,7 +8,6 @@ import Image from 'next/image';
 import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, Input, Label } from '@dissafyt/ui';
 import { Lock, Mail, ShieldCheck } from 'lucide-react';
 import { PasswordInput } from '../../components/password-input';
-import { FacebookLoginButton } from '../../components/facebook-login-button';
 
 function LoginForm() {
   const router = useRouter();
@@ -90,22 +89,6 @@ function LoginForm() {
             {errorMsg}
           </div>
         )}
-
-        <div className="mb-4 space-y-3">
-          <FacebookLoginButton
-            redirectTo={redirectUrl}
-            label="Continue with Facebook"
-            onError={(msg) => setErrorMsg(msg)}
-          />
-          <div className="relative flex items-center py-1">
-            <div className="flex-grow border-t border-zinc-800" />
-            <span className="mx-3 shrink text-[11px] uppercase tracking-wider text-zinc-500 font-mono">
-              or with email
-            </span>
-            <div className="flex-grow border-t border-zinc-800" />
-          </div>
-        </div>
-
         <form onSubmit={handleLogin} className="space-y-4">
           <div className="space-y-2">
             <Label htmlFor="email">Email</Label>

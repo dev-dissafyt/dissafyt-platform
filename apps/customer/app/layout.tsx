@@ -16,7 +16,6 @@ import { FloatingContact } from './components/floating-contact';
 import { CookieBanner } from './components/cookie-banner';
 import { NewsletterSignup } from './components/newsletter-signup';
 import { OutboundLink } from './components/outbound-link';
-import { FacebookSdk } from './components/facebook-sdk';
 
 export const metadata: Metadata = {
   title: 'DISSAFYT // The Sharpest Cut. The Heaviest Drip. — Cape Town Flagship',
@@ -49,9 +48,6 @@ export default function RootLayout({
 
             {/* Viewport Scroll Progress Bar */}
             <ScrollProgress />
-
-            {/* Meta / Facebook JS SDK (storefront only) */}
-            {isCustomer && <FacebookSdk />}
 
             {/* Responsive Navigation Bar for Storefront */}
             {isCustomer && <Navbar />}
