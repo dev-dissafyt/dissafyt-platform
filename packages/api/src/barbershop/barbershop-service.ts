@@ -1633,16 +1633,23 @@ export class BarbershopService {
           ? '✅ Paid in Chair'
           : '💵 Pay at Chair';
 
-    const results: Array<{ staff: string; wa_ok: boolean; wa_error?: string; email_ok: boolean }> = [];
+    const results: Array<{
+      staff: string;
+      wa_ok: boolean;
+      wa_message_id?: string | null;
+      wa_error?: string;
+      email_ok: boolean;
+    }> = [];
     let notified = 0;
 
     for (const r of recipients) {
       let waOk = false;
+      let waMessageId: string | null = null;
       let waError: string | undefined;
       let emailOk = false;
 
       if (r.phone) {
-        const waRes = await WhatsAppService.sendBarberNewBookingAlert(r.phone, {
+        const waRes: any = await WhatsAppService.sendBarberNewBookingAlert(r.phone, {
           id: params.bookingId,
           barberName: r.display_name,
           locationName,
@@ -1654,6 +1661,7 @@ export class BarbershopService {
           paymentLabel,
         }).catch((e: any) => ({ success: false, error: e?.message || 'send_failed' }));
         waOk = Boolean(waRes?.success);
+        waMessageId = waRes?.messageId || null;
         if (!waOk) waError = waRes?.error;
       }
 
@@ -1686,8 +1694,27 @@ export class BarbershopService {
         emailOk = Boolean(mailRes?.success);
       }
 
-      if (waOk || emailOk) notified += 1;
-      results.push({ staff: r.display_name, wa_ok: waOk, ...(waError ? { wa_error: waError } : {}), email_ok: emailOk });
+      if (waOk || emailOk) {
+        notified += 1;
+      } else {
+        // Alert Curtis if a barber alert completely failed to deliver (e.g. closed 24h WA window with no email)
+        const alertPhone = process.env.ADMIN_ALERT_PHONE || process.env.HUMAN_WHATSAPP_NUMBER || '27818082570';
+        const recipientDigits = (r.phone || '').replace(/[^0-9]/g, '');
+        if (alertPhone && alertPhone !== recipientDigits) {
+          await WhatsAppService.sendTextMessage(
+            alertPhone,
+            `⚠️ *BARBER ALERT FAILED*\n\nCould not notify *${r.display_name}* about confirmed booking \`${params.bookingId.slice(0, 8)}\` at *${locationName}* (${dateTimeFormatted}).\nReason: ${waError || 'No active WhatsApp window or email'}`
+          ).catch(() => {});
+        }
+      }
+
+      results.push({
+        staff: r.display_name,
+        wa_ok: waOk,
+        ...(waMessageId ? { wa_message_id: waMessageId } : {}),
+        ...(waError ? { wa_error: waError } : {}),
+        email_ok: emailOk,
+      });
     }
 
     await AuditService.recordLog({

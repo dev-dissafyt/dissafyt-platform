@@ -1592,6 +1592,33 @@ export default function AdminBarbershopPage() {
                               <span className="font-semibold text-amber-300">
                                 {b.staff?.display_name || 'Unassigned'}
                               </span>
+                              {(b as any).barber_alert && (
+                                <span
+                                  title={
+                                    (b as any).barber_alert.error ||
+                                    `${(b as any).barber_alert.staff_name} notification: ${(b as any).barber_alert.status}`
+                                  }
+                                  className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono font-semibold border ${
+                                    (b as any).barber_alert.status === 'read'
+                                      ? 'bg-sky-500/10 text-sky-300 border-sky-500/30'
+                                      : (b as any).barber_alert.status === 'delivered' || (b as any).barber_alert.status === 'emailed'
+                                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                                      : (b as any).barber_alert.status === 'failed'
+                                      ? 'bg-rose-500/10 text-rose-300 border-rose-500/30'
+                                      : 'bg-stone-800 text-stone-300 border-stone-700'
+                                  }`}
+                                >
+                                  {(b as any).barber_alert.status === 'read'
+                                    ? 'Read ✓✓'
+                                    : (b as any).barber_alert.status === 'delivered'
+                                    ? 'Delivered ✓✓'
+                                    : (b as any).barber_alert.status === 'emailed'
+                                    ? 'Emailed ✓'
+                                    : (b as any).barber_alert.status === 'failed'
+                                    ? 'Alert Failed'
+                                    : 'Sent ✓'}
+                                </span>
+                              )}
                             </div>
                             <div className="flex items-center space-x-1 text-stone-400">
                               <MapPin className="h-3.5 w-3.5 text-amber-500" />

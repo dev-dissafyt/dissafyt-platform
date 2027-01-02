@@ -5,6 +5,84 @@ import { requireAdminAuth, isAuthFailure } from '@/lib/auth-guard';
 
 export const dynamic = 'force-dynamic';
 
+async function attachBarberAlertStatus(bookings: any[]): Promise<any[]> {
+  if (!Array.isArray(bookings) || bookings.length === 0) return bookings;
+  try {
+    const admin = getSupabaseAdminClient();
+    const bookingIds = bookings.map((b: any) => b.id).filter(Boolean);
+    if (bookingIds.length === 0) return bookings;
+
+    const { data: logs } = await admin
+      .from('audit_logs')
+      .select('entity_id, changes, created_at')
+      .eq('action', 'barber.booking_notified')
+      .in('entity_id', bookingIds)
+      .order('created_at', { ascending: false });
+
+    if (!logs || logs.length === 0) return bookings;
+
+    const latestByBooking = new Map<string, any>();
+    const waMsgIds: string[] = [];
+    for (const log of logs) {
+      if (!latestByBooking.has(log.entity_id)) {
+        latestByBooking.set(log.entity_id, log);
+        const results = (log.changes as any)?.results;
+        if (Array.isArray(results)) {
+          for (const r of results) {
+            if (r?.wa_message_id) waMsgIds.push(String(r.wa_message_id));
+          }
+        }
+      }
+    }
+
+    const receiptByMsgId = new Map<string, { status: string; error_message?: string | null }>();
+    if (waMsgIds.length > 0) {
+      const { data: waRows } = await admin
+        .from('whatsapp_messages')
+        .select('meta_message_id, status, error_message')
+        .in('meta_message_id', waMsgIds);
+      for (const row of waRows || []) {
+        if (row.meta_message_id) {
+          receiptByMsgId.set(row.meta_message_id, {
+            status: row.status,
+            error_message: row.error_message,
+          });
+        }
+      }
+    }
+
+    return bookings.map((b: any) => {
+      const log = latestByBooking.get(b.id);
+      if (!log) return b;
+      const results = (log.changes as any)?.results;
+      const first = Array.isArray(results) ? results[0] : null;
+      if (!first) return b;
+
+      const receipt = first.wa_message_id ? receiptByMsgId.get(String(first.wa_message_id)) : null;
+      let status: 'read' | 'delivered' | 'sent' | 'emailed' | 'failed' = 'failed';
+      let error: string | undefined = first.wa_error || receipt?.error_message || undefined;
+
+      if (receipt?.status === 'read') status = 'read';
+      else if (receipt?.status === 'delivered') status = 'delivered';
+      else if (receipt?.status === 'failed') status = 'failed';
+      else if (receipt?.status === 'sent' || first.wa_ok) status = 'sent';
+      else if (first.email_ok) status = 'emailed';
+
+      return {
+        ...b,
+        barber_alert: {
+          staff_name: first.staff || b.staff?.display_name || 'Barber',
+          status,
+          ...(error && status === 'failed' ? { error } : {}),
+        },
+      };
+    });
+  } catch (err) {
+    console.warn('[Bookings API] attachBarberAlertStatus warning:', err);
+    return bookings;
+  }
+}
+
 /**
  * GET /api/bookings
  * Returns all platform bookings for administrators, or individual appointments for customers.
@@ -39,7 +117,7 @@ export async function GET(request: NextRequest) {
         locationId,
       });
 
-      return NextResponse.json(bookings);
+      return NextResponse.json(await attachBarberAlertStatus(bookings));
     }
 
     // Otherwise, treat as customer querying their own bookings
@@ -68,7 +146,7 @@ export async function GET(request: NextRequest) {
     // If an administrator calls /api/bookings without specific filters, return the full platform booking list
     if (isAdmin && searchParams.get('scope') !== 'me') {
       const bookings = await AdminBarbershopService.listBookings({});
-      return NextResponse.json(bookings);
+      return NextResponse.json(await attachBarberAlertStatus(bookings));
     }
 
     const bookings = await BarbershopService.getCustomerBookings(authCtx.userId);
