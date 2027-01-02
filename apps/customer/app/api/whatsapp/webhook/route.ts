@@ -6,6 +6,7 @@ import {
   VerificationService,
   DEFAULT_VERIFY_TOKEN,
   WHATSAPP_FLOW_ID,
+  WHATSAPP_FLOW_PUBLISHED,
   BarbershopService,
   HouseCallService,
   OmnichannelOrchestrator,
@@ -71,8 +72,8 @@ function formatBookingDateTime(iso: string): string {
 }
 
 async function launchBookingExperience(to: string, header = 'Select Studio Branch'): Promise<void> {
-  // Prefer the single-screen WhatsApp Calendar Flow popup; fall back seamlessly to the native list picker
-  if (WHATSAPP_FLOW_ID) {
+  // Only invoke the WhatsApp Flow popup once published in Meta (silences error_code 131009 while Flow is held in Draft)
+  if (WHATSAPP_FLOW_PUBLISHED && WHATSAPP_FLOW_ID) {
     const flowRes = await WhatsAppService.sendBookingFlowMessage(to, WHATSAPP_FLOW_ID);
     if (flowRes.success) return;
     console.warn('[WhatsApp Webhook] Booking Flow send failed, falling back to native picker:', flowRes.error);

@@ -93,7 +93,25 @@ const ANNUAL_PASS_INFO_TOOL: ChatToolSchema = {
   },
 };
 
+const LIST_PRODUCTS_TOOL: ChatToolSchema = {
+  type: 'function',
+  function: {
+    name: 'list_products',
+    description: 'Lists live active Dissafyt streetwear products with ZAR prices, available sizes/colors, pre-order deposit details, and direct /shop URLs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: ['string', 'null'],
+          description: 'Optional keyword filter (e.g. hoodie, crewneck, trackpants). Pass null to list all active drops.',
+        },
+      },
+    },
+  },
+};
+
 const COMMERCE_TOOLS: ChatToolSchema[] = [
+  LIST_PRODUCTS_TOOL,
   ANNUAL_PASS_INFO_TOOL,
   {
     type: 'function',
@@ -160,6 +178,7 @@ const ACCOUNT_TOOLS: ChatToolSchema[] = [
 ];
 
 const SUPPORT_TOOLS: ChatToolSchema[] = [
+  LIST_PRODUCTS_TOOL,
   ANNUAL_PASS_INFO_TOOL,
   {
     type: 'function',
@@ -304,6 +323,67 @@ export async function executeTool(
         clientLng: Number(rawArgs.lng),
       });
       return { ok: est.available, data: est };
+    }
+
+    if (name === 'list_products') {
+      const admin = getSupabaseAdminClient();
+      const q = String(rawArgs.query || '').trim().toLowerCase();
+      const siteUrl = getCanonicalSiteUrl();
+
+      const { data: products, error } = await admin
+        .from('products')
+        .select('id, name, slug, description, base_price, is_preorder, preorder_message, preorder_deposit_pct, preorder_target, batch_status, category:categories(name), variants:product_variants(size, color, stock_quantity, is_active)')
+        .eq('is_active', true)
+        .order('created_at', { ascending: false })
+        .limit(20);
+
+      if (error) {
+        return { ok: false, data: { error: 'Could not load products right now.' } };
+      }
+
+      const filtered = (products || []).filter((p: any) => {
+        if (!q) return true;
+        const hay = [p.name, p.slug, p.description, p.category?.name].filter(Boolean).join(' ').toLowerCase();
+        return hay.includes(q);
+      });
+
+      const items = filtered.map((p: any) => {
+        const activeVariants = (p.variants || []).filter((v: any) => v.is_active !== false);
+        const sizes = Array.from(new Set(activeVariants.map((v: any) => v.size).filter(Boolean)));
+        const colors = Array.from(new Set(activeVariants.map((v: any) => v.color).filter(Boolean)));
+        const stockTotal = activeVariants.reduce((sum: number, v: any) => sum + Number(v.stock_quantity || 0), 0);
+        const priceZar = Number(p.base_price || 0);
+        const depositPct = Number(p.preorder_deposit_pct || 50);
+
+        return {
+          name: p.name,
+          category: p.category?.name || 'Streetwear',
+          price_zar: priceZar,
+          url: `${siteUrl}/shop/${p.slug}`,
+          sizes,
+          colors,
+          in_stock_qty: stockTotal,
+          is_preorder: Boolean(p.is_preorder),
+          ...(p.is_preorder
+            ? {
+                preorder_deposit_pct: depositPct,
+                preorder_deposit_zar: Math.round((priceZar * depositPct) / 100),
+                preorder_note: p.preorder_message || null,
+                batch_status: p.batch_status || 'accumulating',
+              }
+            : {}),
+        };
+      });
+
+      return {
+        ok: true,
+        data: {
+          count: items.length,
+          shop_url: `${siteUrl}/shop`,
+          annual_pass_perk: 'Active Annual Cut Pass holders get 10% off their first 2 streetwear pieces automatically at checkout.',
+          products: items,
+        },
+      };
     }
 
     if (name === 'get_annual_pass_info') {

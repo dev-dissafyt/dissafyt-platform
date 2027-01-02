@@ -3,7 +3,8 @@ import { AuditService } from '../audit/audit-service';
 import { getCanonicalSiteUrl } from '../config/domains.config';
 import { WhatsAppSessionService } from './session-service';
 
-export const WHATSAPP_FLOW_ID = process.env.WHATSAPP_FLOW_ID || '4355963527988248';
+export const WHATSAPP_FLOW_ID = process.env.WHATSAPP_FLOW_ID || '';
+export const WHATSAPP_FLOW_PUBLISHED = process.env.WHATSAPP_FLOW_PUBLISHED === 'true';
 export const WHATSAPP_SIGNUP_FLOW_ID = process.env.WHATSAPP_SIGNUP_FLOW_ID || WHATSAPP_FLOW_ID;
 export const WHATSAPP_FEEDBACK_FLOW_ID = process.env.WHATSAPP_FEEDBACK_FLOW_ID || WHATSAPP_FLOW_ID;
 export const WHATSAPP_SUPPORT_FLOW_ID = process.env.WHATSAPP_SUPPORT_FLOW_ID || WHATSAPP_FLOW_ID;
